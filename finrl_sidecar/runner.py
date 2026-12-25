@@ -727,6 +727,35 @@ def task_ai_train(job: dict) -> dict:
     features, returns = prepare_agents(job)
     params = job["params"]
     features, returns = features.iloc[-params["lookback"] :], returns.iloc[-params["lookback"] :]
+    oos_days = min(63, max(20, len(features) // 5))
+    gap = int(params.get("purge", 1)) + int(params.get("embargo", 5))
+    oos_sharpe: float | None = None
+    oos_first: str | None = None
+    oos_last: str | None = None
+    if len(features) > oos_days + gap + 60:
+        train_end = len(features) - (oos_days + gap)
+        val_features = features.iloc[:train_end]
+        val_returns = returns.iloc[:train_end]
+        val_mean, val_std = val_features.mean(), val_features.std().replace(0, 1)
+        val_agent = fit_agent(
+            params["algorithm"],
+            standardized(val_features, val_mean, val_std),
+            val_returns.to_numpy(),
+            params,
+            params["seed"],
+        )
+        oos_slice = slice(-(oos_days + 1), None)
+        oos_nets, _, _ = roll_out(
+            val_agent,
+            standardized(features.iloc[oos_slice], val_mean, val_std),
+            returns.iloc[oos_slice].to_numpy(),
+            params["cost"],
+            cash_weights(returns.shape[1]),
+        )
+        oos_sharpe = sharpe(oos_nets)
+        oos_first = features.index[-oos_days].strftime("%Y-%m-%d")
+        oos_last = features.index[-1].strftime("%Y-%m-%d")
+
     mean, std = features.mean(), features.std().replace(0, 1)
     train = standardized(features, mean, std)
     agent = fit_agent(params["algorithm"], train, returns.to_numpy(), params, params["seed"])
@@ -745,6 +774,9 @@ def task_ai_train(job: dict) -> dict:
         "days": len(features),
         "assets": list(returns.columns),
         "in_sample_sharpe": sharpe(nets),
+        "oos_sharpe": oos_sharpe,
+        "oos_first": oos_first,
+        "oos_last": oos_last,
     }
 
 

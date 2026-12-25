@@ -24,7 +24,7 @@ from app.features.scanner import headlines as headline_rules
 from app.features.scanner.filings import Filing
 from app.features.scanner.headlines import Event
 from app.features.scanner.news import SUMMARY_CHARS, Headline, Sentiment, parse
-from app.features.scanner.sentiment import MIN_GATE_SAMPLE, MODEL, OPEN_RATE
+from app.features.scanner.sentiment import MIN_GATE_SAMPLE, OPEN_RATE, active_model_id
 
 
 class PostgresFilingStore:
@@ -529,7 +529,8 @@ class PostgresSentimentStore:
             stmt = insert(news_sentiment_cache).values(rows).on_conflict_do_nothing()
             connection.execute(stmt)
 
-    def unmeasured(self, limit: int, model: str = MODEL) -> list[tuple[str, str]]:
+    def unmeasured(self, limit: int, model: str | None = None) -> list[tuple[str, str]]:
+        target = model if model is not None else active_model_id()
         with self.engine.connect() as connection:
             rows = connection.execute(
                 sa.select(news_sentiment_cache.c.text_hash, news_articles.c.headline)
@@ -541,32 +542,34 @@ class PostgresSentimentStore:
                     ).join(news_articles, news_articles.c.id == article_sentiment.c.article_id)
                 )
                 .where(
-                    news_sentiment_cache.c.model == model,
+                    news_sentiment_cache.c.model == target,
                     news_sentiment_cache.c.uncertainty.is_(None),
                 )
                 .limit(limit)
             ).all()
             return [(str(row[0]), str(row[1])) for row in rows]
 
-    def measured(self, spreads: dict[str, float], model: str = MODEL) -> None:
+    def measured(self, spreads: dict[str, float], model: str | None = None) -> None:
         if not spreads:
             return
+        target = model if model is not None else active_model_id()
         with self.engine.begin() as connection:
             for key, value in spreads.items():
                 connection.execute(
                     sa.update(news_sentiment_cache)
                     .where(
                         news_sentiment_cache.c.text_hash == key,
-                        news_sentiment_cache.c.model == model,
+                        news_sentiment_cache.c.model == target,
                     )
                     .values(uncertainty=float(value))
                 )
 
-    def calibrate(self, now: datetime, model: str = MODEL) -> float | None:
+    def calibrate(self, now: datetime, model: str | None = None) -> float | None:
+        target = model if model is not None else active_model_id()
         with self.engine.begin() as connection:
             rows = connection.execute(
                 sa.select(news_sentiment_cache.c.uncertainty).where(
-                    news_sentiment_cache.c.model == model,
+                    news_sentiment_cache.c.model == target,
                     news_sentiment_cache.c.uncertainty.is_not(None),
                     news_sentiment_cache.c.processed <= now,
                 )
@@ -576,7 +579,7 @@ class PostgresSentimentStore:
                 return None
             tau = float(np.quantile(values, OPEN_RATE))
             stmt = insert(sentiment_gate).values(
-                model=model,
+                model=target,
                 tau=tau,
                 open_rate=OPEN_RATE,
                 sample_size=len(values),
@@ -595,10 +598,11 @@ class PostgresSentimentStore:
             )
         return tau
 
-    def gate(self, model: str = MODEL) -> float | None:
+    def gate(self, model: str | None = None) -> float | None:
+        target = model if model is not None else active_model_id()
         with self.engine.connect() as connection:
             row = connection.execute(
-                sa.select(sentiment_gate.c.tau).where(sentiment_gate.c.model == model)
+                sa.select(sentiment_gate.c.tau).where(sentiment_gate.c.model == target)
             ).one_or_none()
         return None if row is None else float(row[0])
 

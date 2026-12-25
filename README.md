@@ -50,6 +50,10 @@ the node's last heartbeat; a stopped or silent node is not started by this
 read-only endpoint. Broker stream problems remain visible until connectivity
 recovers.
 
+The intelligence evidence dossier and Command Center count rejected or failed
+commands from the last 24 hours (UTC). Older commands remain in audit history;
+they do not continue to raise a "recent rejection" attention item indefinitely.
+
 ## Layout
 
 | Path | What it holds |

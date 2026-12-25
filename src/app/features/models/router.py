@@ -21,29 +21,32 @@ class Promotion(BaseModel):
 
 def register_finbert() -> RegisteredModel:
     """The headline classifier the scanner scores with: pinned weights, so always production."""
+    spec = sentiment.active_spec()
+    model_id = spec.model_id
+    model_dir = str(sentiment.active_model_dir().resolve())
     with transaction() as connection:
         registry.register(
             connection,
-            sentiment.MODEL,
+            model_id,
             "finbert",
             "classifier",
             "Financial PhraseBank (as published with the weights)",
             {
-                "repo": sentiment.REPO,
-                "revision": sentiment.REVISION,
+                "repo": spec.repo,
+                "revision": spec.revision,
+                "license": spec.license,
+                "commercial": spec.commercial,
                 "fallback_below": sentiment.FALLBACK_BELOW,
             },
-            str(sentiment.MODEL_DIR.resolve()),
+            model_dir,
             {"gates": [{"name": "Pinned weights at a fixed revision", "passed": True}]},
             strategy="scanner-sleeve",
             feature_version={"input": "headline text"},
         )
         found = registry.production(connection, "finbert")
-        if found is None or found.model_id != sentiment.MODEL:
-            reason = f"Published weights pinned at revision {sentiment.REVISION}"
-            return registry.promote(
-                connection, sentiment.MODEL, "pinned", reason, require_gates=False
-            )
+        if found is None or found.model_id != model_id:
+            reason = f"Published weights pinned at revision {spec.revision}"
+            return registry.promote(connection, model_id, "pinned", reason, require_gates=False)
         return found
 
 

@@ -272,7 +272,7 @@ def test_a_new_month_trains_every_agent_again(
     sidecar.last = date(2026, 11, 30)
     history.cached_prices.cache_clear()
     desk.run()
-    assert sidecar.tasks() == ["ai_train", "ai_shadow", "ai_shadow", "ai_explain"] * 3
+    assert sidecar.tasks() == ["ai_train", "ai_shadow", "ai_explain"] * 3
     assert all(model.version == 1 for model in desk.state.models.values())
     challengers = desk.state.challengers.values()
     assert [(c.model.version, c.model.trained) for c in challengers] == [(2, date(2026, 12, 1))] * 3
@@ -296,6 +296,25 @@ def test_the_ensemble_asks_for_every_agent_and_other_names_are_not_applicable(
     assert desk.request_retrain("ai-ensemble").startswith("scheduled")
     assert desk.state.retrain == ["a2c", "ppo", "sac"]
     assert desk.request_retrain("halal-etf-trend") == "not applicable: not an agent"
+
+
+def test_retraining_waits_for_an_existing_challenger_without_promising_a_deadline(
+    desk: AgentDesk,
+) -> None:
+    desk.run()
+    challenge(desk, 0.001)
+    message = desk.request_retrain("ai-ppo")
+    assert message == "queued: waiting for the current challenger's shadow evaluation"
+    assert desk.status().agents[0].retrain_pending
+    assert not desk.due("ppo")
+    assert desk.judge("ppo") is True
+    assert desk.state.retrain == ["ppo"] and desk.due("ppo")
+
+
+def test_a_disabled_agent_keeps_the_request_but_does_not_promise_training(desk: AgentDesk) -> None:
+    desk.enabled = False
+    assert desk.request_retrain("ai-a2c") == "queued: AI agents are disabled"
+    assert desk.status().agents[2].retrain_pending
 
 
 def test_the_agents_and_their_ensemble_are_offered_to_the_drift_monitor(desk: AgentDesk) -> None:
@@ -449,7 +468,10 @@ def challenge(desk: AgentDesk, edge: float) -> None:
     varied = [0.002 * ((i % 5) - 1.5) for i in range(agents.CHALLENGE_DAYS)]
     champion.returns[-agents.CHALLENGE_DAYS :] = varied
     earned = [value + edge for value in varied]
-    model = desk.state.models["ppo"].model_copy(update={"version": 2})
+    cutoff = days[0] - timedelta(days=1)
+    model = desk.state.models["ppo"].model_copy(
+        update={"version": 2, "last": cutoff, "trained": cutoff}
+    )
     desk.state.challengers["ppo"] = agents.Challenger(
         model=model,
         artifact="v2.zip",
@@ -497,6 +519,49 @@ def test_a_challenger_is_judged_only_after_thirty_sessions(desk: AgentDesk) -> N
     desk.state.challengers["ppo"].shadow.dates.pop()
     desk.state.challengers["ppo"].shadow.returns.pop()
     assert desk.judge("ppo") is None and "ppo" in desk.state.challengers
+
+
+def test_persisted_training_sessions_do_not_count_toward_challenger_admission(
+    desk: AgentDesk,
+) -> None:
+    desk.run()
+    challenge(desk, 0.001)
+    challenger = desk.state.challengers["ppo"]
+    challenger.model = challenger.model.model_copy(update={"last": challenger.shadow.dates[-3]})
+    desk._save()
+    restored = AgentDesk(STOCKS, CRYPTO, root=desk.root)
+    status = restored.status().agents[0].challenger
+    assert status is not None
+    assert status.days == 2 and status.needed == 30
+    assert restored.judge("ppo") is None
+    assert restored.state.models["ppo"].version == 1
+
+
+def test_progress_uses_the_same_strict_forward_gate_as_promotion(desk: AgentDesk) -> None:
+    desk.run()
+    challenge(desk, 0.001)
+    challenger = desk.state.challengers["ppo"]
+    challenger.model = challenger.model.model_copy(update={"trained": challenger.shadow.dates[-4]})
+    challenger.shadow.returns[-2] = float("nan")
+    status = desk.status().agents[0].challenger
+    assert status is not None and status.days == 2
+    assert desk.judge("ppo") is None
+
+
+def test_catch_up_training_starts_the_challenger_after_its_training_window(
+    desk: AgentDesk, sidecar: Sidecar, clock: list[date]
+) -> None:
+    desk.run()
+    clock[0] = date(2026, 12, 1)
+    sidecar.last = date(2026, 11, 30)
+    history.cached_prices.cache_clear()
+    desk.run()
+    challenger = desk.state.challengers["a2c"]
+    assert challenger.shadow.since == challenger.model.last == sidecar.last
+    assert challenger.shadow.dates == []
+    status = desk.status().agents[2].challenger
+    assert status is not None and status.days == 0
+    assert status.sharpe is None and status.champion_sharpe is None
 
 
 def test_a_model_and_a_decision_from_before_the_explanations_are_explained_at_the_next_run(
@@ -719,3 +784,619 @@ def test_registered_ensemble_never_offers_targets_without_current_eligibility(
     desk.enabled = True
     monkeypatch.setattr(desk, "ensemble_eligible", lambda: False)
     assert desk.ensemble_target() is None
+
+
+def trending_prices(last: date, days: int = 400) -> pd.DataFrame:
+    index = pd.bdate_range(end=last, periods=days)
+    frames = []
+    for offset, tic in enumerate(agents.UNIVERSE):
+        trend = np.linspace(100.0, 135.0 + 5.0 * offset, days)
+        wiggle = np.sin(np.arange(days) / 5.0) * 0.5
+        frames.append(
+            pd.DataFrame(
+                {
+                    "date": index.strftime("%Y-%m-%d"),
+                    "tic": tic,
+                    "close": trend + wiggle,
+                }
+            )
+        )
+    return pd.concat(frames).reset_index(drop=True)
+
+
+def test_train_passes_oos_and_baseline_sharpe_into_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = trending_prices(LATEST, days=400)
+    days = sorted(data["date"].unique())
+    oos_first, oos_last = days[-30], days[-1]
+    captured_gates: list[list[dict[str, Any]]] = []
+
+    class Registry:
+        def production(self, algorithm: str) -> None:
+            return None
+
+        def publish(
+            self, model: Any, artifact: str, extra: Any, gates: list[dict[str, Any]], features: Any
+        ) -> None:
+            captured_gates.append(gates)
+
+        def promote(self, *args: Any) -> None:
+            return None
+
+        def reject(self, *args: Any) -> None:
+            return None
+
+    def oos_sidecar(
+        task: str, params: dict[str, Any], files: dict[str, pd.DataFrame], timeout: float = 0
+    ) -> JobResult:
+        Path(params["model_path"]).write_text("model")
+        Path(params["scaler_path"]).write_text("{}")
+        return JobResult(
+            task=task,
+            status="ok",
+            seconds=1.0,
+            data={
+                "first": days[0],
+                "last": days[-1],
+                "days": len(days),
+                "assets": ["HLAL", "SPUS"],
+                "in_sample_sharpe": 1.5,
+                "oos_sharpe": 50.0,
+                "oos_first": oos_first,
+                "oos_last": oos_last,
+            },
+        )
+
+    desk = AgentDesk(
+        STOCKS,
+        CRYPTO,
+        audit.AuditLog(tmp_path / "audit.jsonl"),
+        tmp_path / "ai",
+        oos_sidecar,
+        lambda: TODAY,
+    )
+    desk.registry = Registry()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        history,
+        "cached_closes",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should use data")),
+    )
+
+    model = desk.train("ppo", data)
+    assert model.algorithm == "ppo"
+    assert "ppo" in desk.state.models
+    assert desk.state.attempted["ppo"] == TODAY
+    assert len(captured_gates) == 1
+    gate_names = [gate["name"] for gate in captured_gates[0]]
+    assert gate_names == [
+        "Learned from its training window",
+        "Its weights are on disk",
+        "Positive out-of-sample Sharpe",
+        "Beats simple baseline out-of-sample",
+    ]
+    assert all(gate["passed"] for gate in captured_gates[0])
+
+
+def test_oos_admission_failure_rejects_and_prevents_same_month_retrain_storm(
+    tmp_path: Path, clock: list[date]
+) -> None:
+    data = trending_prices(LATEST, days=400)
+    days = sorted(data["date"].unique())
+    oos_first, oos_last = days[-30], days[-1]
+    rejected_reasons: list[str] = []
+
+    class Registry:
+        def production(self, algorithm: str) -> None:
+            return None
+
+        def publish(self, *args: Any) -> None:
+            return None
+
+        def promote(self, *args: Any) -> None:
+            return None
+
+        def reject(self, _model: Any, reason: str) -> None:
+            rejected_reasons.append(reason)
+
+    def weak_oos_sidecar(
+        task: str, params: dict[str, Any], files: dict[str, pd.DataFrame], timeout: float = 0
+    ) -> JobResult:
+        Path(params["model_path"]).write_text("model")
+        Path(params["scaler_path"]).write_text("{}")
+        return JobResult(
+            task=task,
+            status="ok",
+            seconds=1.0,
+            data={
+                "first": days[0],
+                "last": days[-1],
+                "days": len(days),
+                "assets": ["HLAL", "SPUS"],
+                "in_sample_sharpe": 1.2,
+                "oos_sharpe": -0.4,
+                "oos_first": oos_first,
+                "oos_last": oos_last,
+            },
+        )
+
+    desk = AgentDesk(
+        STOCKS,
+        CRYPTO,
+        audit.AuditLog(tmp_path / "audit.jsonl"),
+        tmp_path / "ai",
+        weak_oos_sidecar,
+        lambda: clock[0],
+    )
+    desk.registry = Registry()  # type: ignore[assignment]
+    desk.train("ppo", data)
+
+    assert "ppo" not in desk.state.models
+    assert desk.state.attempted["ppo"] == TODAY
+    assert rejected_reasons and "Positive out-of-sample Sharpe" in rejected_reasons[-1]
+    # Same month: does not re-trigger training automatically.
+    assert desk.due("ppo") is False
+    # Explicit request_retrain overrides the same-month guard.
+    desk.enabled = True
+    desk.request_retrain("ai-ppo")
+    assert desk.due("ppo") is True
+    # Clearing retrain returns to guarded state in same month, then allows next month.
+    desk.state.retrain = []
+    assert desk.due("ppo") is False
+    clock[0] = date(2026, 12, 1)
+    assert desk.due("ppo") is True
+
+
+def test_agent_desk_dispatch_hook_and_cross_process_reload(
+    tmp_path: Path, sidecar: Sidecar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.features.systematic import ai_tasks
+
+    monkeypatch.setattr(agents, "FIRST_RUN", timedelta(milliseconds=30))
+    dispatched: list[str] = []
+
+    async def scenario() -> None:
+        started = AgentDesk(
+            STOCKS,
+            CRYPTO,
+            audit.AuditLog(tmp_path / "log.jsonl"),
+            tmp_path / "ai",
+            sidecar,
+            dispatch=lambda: dispatched.append("queued"),
+        )
+        started.enabled = True
+        started.start()
+        for _ in range(100):
+            if dispatched:
+                break
+            await asyncio.sleep(0.02)
+        started.stop()
+
+    asyncio.run(scenario())
+    assert dispatched == ["queued"]
+    assert sidecar.calls == []
+
+    # Simulate another process (Celery worker) writing state.json and busy.json.
+    reader = AgentDesk(STOCKS, CRYPTO, root=tmp_path / "ai", today=lambda: TODAY)
+    assert reader.status().agents[0].model is None
+    assert reader.status().busy is None
+
+    writer = AgentDesk(STOCKS, CRYPTO, root=tmp_path / "ai", sidecar=sidecar) if False else None
+    del writer
+    worker_desk = AgentDesk(
+        STOCKS,
+        CRYPTO,
+        audit.AuditLog(tmp_path / "worker.jsonl"),
+        tmp_path / "ai",
+        sidecar,
+        lambda: TODAY,
+    )
+    monkeypatch.setattr(history, "ohlcv", lambda *_a, **_k: prices(sidecar.last))
+
+    def closes(_s: object, _c: object, symbols: list[str], _y: float) -> pd.DataFrame:
+        frame = prices(sidecar.last).pivot(index="date", columns="tic", values="close")[symbols]
+        frame.index = pd.to_datetime(frame.index)
+        return frame
+
+    serve(monkeypatch, closes)
+    worker_desk.enabled = True
+    worker_desk.run()
+
+    ai_tasks.set_busy_marker("sac", root=tmp_path / "ai", redis_client=False)
+    status = reader.status()
+    assert status.busy == "sac"
+    assert status.agents[0].model is not None and status.agents[0].model.version == 1
+    ai_tasks.clear_busy_marker(root=tmp_path / "ai", redis_client=False)
+    assert reader.status().busy is None
+
+
+def test_ai_tasks_dispatch_lock_and_worker_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fakeredis
+
+    from app import worker
+    from app.core.settings import Settings
+    from app.features.systematic import ai_tasks
+
+    fake_redis = fakeredis.FakeRedis(decode_responses=True)
+    ai_root = tmp_path / "ai"
+    settings = Settings(
+        alpaca_api_key="key",
+        alpaca_api_secret="secret",
+        ai_agents=True,
+        state_backend="local",
+    )
+    monkeypatch.setattr(ai_tasks, "AGENTS_ROOT", ai_root)
+    monkeypatch.setattr(ai_tasks, "_redis_client", lambda *_a, **_k: fake_redis)
+    monkeypatch.setattr(ai_tasks, "get_settings", lambda: settings)
+
+    assert "app.features.systematic.ai_tasks" in worker.app.conf.include
+    assert worker.app.conf.task_routes["app.worker.run_ai_agents"] == {"queue": "ai"}
+    assert "app.worker.run_ai_agents" in worker.app.tasks
+
+    enqueued: list[str] = []
+
+    def fake_apply_async(**kwargs: Any) -> str:
+        enqueued.append(str(kwargs.get("queue")))
+        return "task-1"
+
+    monkeypatch.setattr(ai_tasks.run_ai_agents, "apply_async", fake_apply_async)
+
+    assert ai_tasks.dispatch_ai_agents() == "task-1"
+    assert enqueued == ["ai"]
+    # Second dispatch while busy marker is active is deduplicated.
+    assert ai_tasks.dispatch_ai_agents() is None
+    assert enqueued == ["ai"]
+    ai_tasks.clear_busy_marker(root=ai_root, redis_client=fake_redis)
+
+    # Verify run_ai_agents acquires Redis fallback lock when DB is unavailable and clears marker.
+    ran: list[bool] = []
+
+    class FakeDesk:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.registry: Any = None
+            self.mood: Any = None
+            self.enabled = False
+
+        def run(self) -> None:
+            ran.append(self.enabled)
+            assert ai_tasks.read_busy_marker(ai_root, redis_client=fake_redis) == "running"
+            # Concurrent invocation skips because Redis lock is held.
+            assert ai_tasks.run_ai_agents() == {"status": "skipped", "reason": "locked"}
+
+    monkeypatch.setattr(ai_tasks, "AgentDesk", FakeDesk)
+    monkeypatch.setattr(ai_tasks, "_build_mood", lambda *_a, **_k: None)
+    monkeypatch.setattr(ai_tasks, "get_stock_data_client", lambda: STOCKS)
+    monkeypatch.setattr(ai_tasks, "get_crypto_data_client", lambda: CRYPTO)
+
+    result = ai_tasks.run_ai_agents()
+    assert result == {"status": "ok"}
+    assert ran == [True]
+    assert ai_tasks.read_busy_marker(ai_root, redis_client=fake_redis) is None
+
+
+def test_missing_models_after_same_month_rejection_do_not_keyerror_on_run(
+    desk: AgentDesk,
+    sidecar: Sidecar,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for algo in agents.ALGORITHMS:
+        assert desk.owes(algo) is False
+        assert desk.unqueued(algo) is False
+
+    # Case 1: backfilled shadow already at LATEST after same-month OOS rejection.
+    desk.state.models = {}
+    desk.state.attempted = dict.fromkeys(agents.ALGORITHMS, TODAY)
+    desk.state.shadow = {
+        algo: agents.Shadow(
+            assets=ASSETS,
+            dates=[LATEST],
+            returns=[0.001],
+            applied=[[0.4, 0.4, 0.2]],
+            since=LATEST,
+            backfilled=True,
+        )
+        for algo in agents.ALGORITHMS
+    }
+    desk._save()
+
+    for algo in agents.ALGORITHMS:
+        assert desk.owes(algo) is False
+        assert desk.current(algo, LATEST) is True
+
+    ohlcv_calls: list[bool] = []
+    original_ohlcv = history.ohlcv
+
+    def tracked_ohlcv(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        ohlcv_calls.append(True)
+        return original_ohlcv(*args, **kwargs)
+
+    monkeypatch.setattr(history, "ohlcv", tracked_ohlcv)
+
+    desk.run()
+    assert ohlcv_calls == []
+    assert sidecar.calls == []
+    assert desk.state.models == {}
+    assert desk.busy is None
+
+    # Case 2: backfilled shadow behind LATEST (e.g. yesterday's close) after same-month rejection.
+    yesterday = LATEST - timedelta(days=1)
+    for shadow in desk.state.shadow.values():
+        shadow.since = yesterday
+        shadow.dates = [yesterday]
+    desk._save()
+
+    for algo in agents.ALGORITHMS:
+        assert desk.owes(algo) is False
+        assert desk.current(algo, LATEST) is False
+
+    desk.run()
+    assert sidecar.calls == []
+    assert desk.state.models == {}
+    assert desk.busy is None
+
+
+def test_state_save_merges_external_retrain_and_detects_same_tick_replace(
+    desk: AgentDesk, tmp_path: Path, sidecar: Sidecar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk.run()
+    sidecar.calls.clear()
+
+    # Simulate API writing retrain requests for ppo & sac while worker trains ppo.
+    external = AgentDesk(STOCKS, CRYPTO, root=tmp_path / "ai", today=lambda: TODAY)
+    dispatched: list[str] = []
+    external.enabled = True
+    external.dispatch = lambda: dispatched.append("dispatched")
+    assert external.request_retrain("ai-ppo").startswith("scheduled")
+    assert external.request_retrain("ai-sac").startswith("scheduled")
+    assert dispatched == ["dispatched", "dispatched"]
+
+    # Desk clears ppo in train() and saves: sac from disk must be preserved, ppo stays cleared.
+    desk.state.retrain = [name for name in desk.state.retrain if name != "ppo"]
+    desk._cleared_retrain.add("ppo")
+    desk._save()
+    assert desk.state.retrain == ["sac"]
+    reloaded = AgentDesk(STOCKS, CRYPTO, root=tmp_path / "ai", today=lambda: TODAY)
+    assert reloaded.state.retrain == ["sac"]
+
+    # Verify (mtime, ino, size) tuple detects change even if st_mtime_ns is identical.
+    import os
+
+    stamp = desk._state_mtime_ns
+    assert stamp is not None
+    external.request_retrain("ai-a2c")
+    os.utime(tmp_path / "ai" / "state.json", ns=(stamp[0], stamp[0]))
+    current = desk._current_mtime()
+    assert current is not None and current[0] == stamp[0] and current != stamp
+    desk._reload_locked()
+    assert desk.state.retrain == ["a2c", "sac"]
+
+
+def test_request_retrain_dispatch_errors_are_ignored_and_disabled_does_not_dispatch(
+    desk: AgentDesk,
+) -> None:
+    dispatched: list[str] = []
+
+    def failing_dispatch() -> None:
+        dispatched.append("tried")
+        raise RuntimeError("broker down")
+
+    desk.dispatch = failing_dispatch
+    assert desk.request_retrain("ai-ppo") == "scheduled for the next available agent check"
+    assert dispatched == ["tried"]
+    # Duplicate request for already-queued ppo does not re-dispatch.
+    assert desk.request_retrain("ai-ppo") == "scheduled for the next available agent check"
+    assert dispatched == ["tried"]
+
+    desk.enabled = False
+    assert desk.request_retrain("ai-sac") == "queued: AI agents are disabled"
+    assert dispatched == ["tried"]
+
+
+def test_request_drift_retrain_no_storm_guard_and_per_algo_ensemble_expansion(
+    desk: AgentDesk, clock: list[date]
+) -> None:
+    dispatched: list[str] = []
+    desk.dispatch = lambda: dispatched.append("queued")
+    desk.state.models = {}
+    desk.state.attempted = {
+        "ppo": TODAY,  # Same-month missing-model cooldown & >= observed_on
+        "sac": TODAY - timedelta(days=2),  # 2026-11-01: earlier day, same-month cooldown
+    }
+    desk._save()
+
+    assert desk.request_drift_retrain("halal-etf-rotation") == "not applicable: not an agent"
+    assert (
+        desk.request_drift_retrain("ai-ppo", observed_on=TODAY)
+        == "skipped: already attempted since drift"
+    )
+    assert (
+        desk.request_drift_retrain("ai-sac", observed_on=TODAY)
+        == "skipped: already attempted since drift"
+    )
+    assert dispatched == []
+
+    # Ensemble expands per algorithm: ppo & sac skipped, a2c is queued & dispatched.
+    result = desk.request_drift_retrain("ai-ensemble", observed_on=TODAY)
+    assert result == "scheduled for the next available agent check"
+    assert desk.state.retrain == ["a2c"]
+    assert dispatched == ["queued"]
+
+    # Next month clears missing-model cooldown when observed_on > attempted.
+    clock[0] = date(2026, 12, 1)
+    assert (
+        desk.request_drift_retrain("ai-ppo", observed_on=date(2026, 12, 1))
+        == "scheduled for the next available agent check"
+    )
+    assert desk.state.retrain == ["a2c", "ppo"]
+
+
+def test_ai_tasks_request_drift_retrain_and_worker_nightly_drift_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import worker
+    from app.core.settings import Settings
+    from app.features.systematic import ai_tasks
+
+    ai_root = tmp_path / "ai"
+    settings = Settings(
+        alpaca_api_key="key",
+        alpaca_api_secret="secret",
+        ai_agents=True,
+        state_backend="local",
+    )
+    monkeypatch.setattr(ai_tasks, "AGENTS_ROOT", ai_root)
+    monkeypatch.setattr(ai_tasks, "get_settings", lambda: settings)
+    monkeypatch.setattr(ai_tasks, "get_stock_data_client", lambda: STOCKS)
+    monkeypatch.setattr(ai_tasks, "get_crypto_data_client", lambda: CRYPTO)
+
+    dispatched: list[str] = []
+    monkeypatch.setattr(ai_tasks, "dispatch_ai_agents", lambda: dispatched.append("yes"))
+
+    assert (
+        ai_tasks.request_drift_retrain("ai-ppo", observed_on=TODAY)
+        == "scheduled for the next available agent check"
+    )
+    assert dispatched == ["yes"]
+
+    # Mark ppo attempted today with no active model -> subsequent drift retrain is skipped.
+    disk_desk = AgentDesk(STOCKS, CRYPTO, root=ai_root, today=lambda: TODAY)
+    disk_desk.state.attempted["ppo"] = TODAY
+    disk_desk.state.retrain = []
+    disk_desk._save()
+    assert (
+        ai_tasks.request_drift_retrain("ai-ppo", observed_on=TODAY)
+        == "skipped: already attempted since drift"
+    )
+    assert dispatched == ["yes"]
+
+    # Verify worker.nightly_drift wires retrain callback with observed_on=now.date().
+    from app.features.models import drift as models_drift
+
+    captured_sources: list[Any] = []
+    called_with: list[tuple[str, date | None]] = []
+
+    def fake_request_drift(subject: str, observed_on: date | None = None) -> str:
+        called_with.append((subject, observed_on))
+        return "ok"
+
+    monkeypatch.setattr(ai_tasks, "request_drift_retrain", fake_request_drift)
+
+    class DummyCtx:
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    def fake_nightly(_conn: Any, sources: Any, _floor: float, _now: Any) -> list[Any]:
+        captured_sources.append(sources)
+        return []
+
+    monkeypatch.setattr(worker, "transaction", DummyCtx)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(models_drift, "nightly", fake_nightly)
+    worker.nightly_drift()
+    assert len(captured_sources) == 1
+    assert captured_sources[0].retrain is not None
+    captured_sources[0].retrain("ppo")
+    assert called_with and called_with[0][0] == "ppo" and isinstance(called_with[0][1], date)
+
+
+def test_run_rechecks_retrain_arriving_while_busy_before_exiting(
+    desk: AgentDesk, sidecar: Sidecar, tmp_path: Path
+) -> None:
+    desk.run()
+    sidecar.calls.clear()
+
+    # Queue sac initially, and while sac trains, external API queues ppo.
+    desk.request_retrain("ai-sac")
+    injected = False
+    original_job = desk.job
+
+    def job_with_concurrent_retrain(
+        task: str, params: dict[str, Any], data: dict[str, pd.DataFrame], timeout: float = 0
+    ) -> JobResult:
+        nonlocal injected
+        result = original_job(task, params, data, timeout=timeout)
+        if task == "ai_train" and params["algorithm"] == "sac" and not injected:
+            injected = True
+            api_desk = AgentDesk(STOCKS, CRYPTO, root=tmp_path / "ai", today=lambda: TODAY)
+            api_desk.enabled = True
+            api_desk.request_retrain("ai-ppo")
+        return result
+
+    desk.job = job_with_concurrent_retrain
+    desk.run()
+    trained = [params["algorithm"] for task, params in sidecar.calls if task == "ai_train"]
+    assert trained == ["sac", "ppo"]
+    assert desk.state.retrain == []
+
+
+def test_orphaned_pending_decisions_with_no_active_model_are_audited_once_and_cleared(
+    desk: AgentDesk, sidecar: Sidecar, tmp_path: Path
+) -> None:
+    # Seed stranded v2 pending items with models={} and same-month attempted (live issue state).
+    desk.state.models = {}
+    desk.state.attempted = dict.fromkeys(agents.ALGORITHMS, TODAY)
+    desk.state.shadow = {
+        algo: agents.Shadow(
+            assets=ASSETS,
+            dates=[LATEST],
+            returns=[0.001],
+            applied=[[0.4, 0.4, 0.2]],
+            since=LATEST,
+            backfilled=True,
+            pending=[agents.Queued(date=LATEST, version=2, observation=[0.1] * len(COLUMNS))],
+        )
+        for algo in agents.ALGORITHMS
+    }
+    desk._save()
+
+    for algo in agents.ALGORITHMS:
+        assert desk.owes(algo) is False
+        assert desk.current(algo, LATEST) is False
+
+    desk.run()
+
+    assert sidecar.calls == []
+    assert all(desk.state.shadow[algo].pending == [] for algo in agents.ALGORITHMS)
+    assert all(item.unexplained == 0 for item in desk.status().agents)
+    assert all(desk.current(algo, LATEST) is True for algo in agents.ALGORITHMS)
+
+    entries = logged(tmp_path)
+    assert len(entries) == 1
+    assert entries[0].payload["agents"] == {}
+    assert entries[0].payload["unexplained"] == [
+        {
+            "agent": algo,
+            "decided": str(LATEST),
+            "reason": "the model that made it is no longer active before it was explained",
+        }
+        for algo in agents.ALGORITHMS
+    ]
+
+    # Without an audit log, orphaned pending items are still cleared and saved.
+    quiet = AgentDesk(STOCKS, CRYPTO, None, tmp_path / "quiet_orphan", sidecar, lambda: TODAY)
+    quiet.enabled = True
+    quiet.state.attempted = {"ppo": TODAY, "sac": TODAY, "a2c": TODAY}
+    quiet.state.shadow = {
+        algo: agents.Shadow(
+            assets=ASSETS,
+            dates=[LATEST],
+            returns=[0.001],
+            applied=[[0.4, 0.4, 0.2]],
+            since=LATEST,
+            backfilled=True,
+            pending=[agents.Queued(date=LATEST, version=2, observation=[0.1])]
+            if algo == "ppo"
+            else [],
+        )
+        for algo in agents.ALGORITHMS
+    }
+    quiet._save()
+    quiet.run()
+    assert quiet.state.shadow["ppo"].pending == []
+    reloaded = AgentDesk(STOCKS, CRYPTO, None, tmp_path / "quiet_orphan", sidecar, lambda: TODAY)
+    assert reloaded.state.shadow["ppo"].pending == []

@@ -78,11 +78,10 @@ from app.features.scanner.pg_stores import (
     PostgresSentimentStore,
 )
 from app.features.scanner.router import router as scanner_router
-from app.features.scanner.sentiment import MODEL_DIR as FINBERT_DIR
-from app.features.scanner.sentiment import Scorer, assert_pinned_finbert_license
+from app.features.scanner.sentiment import Scorer, active_model_dir, assert_pinned_finbert_license
 from app.features.scanner.service import ROOT, Scanner
 from app.features.strategies.router import router as strategies_router
-from app.features.systematic import lab
+from app.features.systematic import ai_tasks, lab
 from app.features.systematic.agents import AgentDesk
 from app.features.systematic.automation import Automation
 from app.features.systematic.catalog import STRATEGIES, open_registry
@@ -198,6 +197,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         get_stock_data_client(), get_crypto_data_client(), log=app.state.automation.audit
     )
     app.state.agents.enabled = settings.ai_agents
+    app.state.agents.dispatch = ai_tasks.dispatch_ai_agents
     app.state.drift.sources.append(app.state.agents)
     app.state.drift.retrain = app.state.agents.request_retrain
     app.state.automation.agents = app.state.agents
@@ -302,7 +302,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "system", f"{title}: {detail}", force=True
         ),
         drift_scores=lambda: watch.drift_scores(app.state.drift),
-        retrain=app.state.agents.request_retrain,
+        retrain=app.state.agents.request_drift_retrain,
     )
     app.state.breakers.start()
     if settings_now.pagerduty_routing_key:
@@ -365,7 +365,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.data_quality.start()
     fetching = (
-        asyncio.create_task(ensure_models({"finbert": FINBERT_DIR}))
+        asyncio.create_task(ensure_models({"finbert": active_model_dir()}))
         if settings_now.auto_fetch_models
         else None
     )

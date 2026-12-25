@@ -16,18 +16,33 @@ from sqlalchemy.engine import Connection
 
 from app import watch
 from app.core import audit
-from app.core.broker import get_crypto_data_client, get_stock_data_client
+from app.core.broker import get_crypto_data_client, get_stock_data_client, get_trading_client
 from app.core.database import engine as db_engine
 from app.core.database import transaction
-from app.core.settings import get_settings
-from app.core.tables import compliance, research_data, strategies, strategy_versions
-from app.features.compliance import fundamentals
+from app.core.settings import Settings, get_settings
+from app.core.tables import (
+    compliance,
+    node_positions,
+    research_data,
+    strategies,
+    strategy_versions,
+)
+from app.features.compliance import fundamentals, sources
+from app.features.compliance.service import symbol_of
 from app.features.compliance.standards import StandardName
 from app.features.drift.monitor import PATH as DRIFT_PATH
 from app.features.lifecycle import gates
 from app.features.lifecycle.service import Lifecycle, by_day
 from app.features.models import drift
-from app.features.systematic import agents, earnings_data, explanations, fundamental_data, signals
+from app.features.portfolio import service as portfolio
+from app.features.systematic import (
+    agents,
+    ai_tasks,
+    earnings_data,
+    explanations,
+    fundamental_data,
+    signals,
+)
 from app.features.systematic.agents import ROOT as AGENTS_ROOT
 from app.features.systematic.agents import State as AgentState
 from app.features.systematic.catalog import STRATEGIES
@@ -35,25 +50,36 @@ from app.quant import history
 
 logger = logging.getLogger(__name__)
 
-app = Celery("algotr", broker=get_settings().celery_broker_url)
+app = Celery(
+    "algotr",
+    broker=get_settings().celery_broker_url,
+    include=["app.features.systematic.ai_tasks"],
+)
+beat_schedule: dict[str, dict[str, Any]] = {
+    "nightly-drift": {
+        "task": "app.worker.nightly_drift",
+        "schedule": crontab(hour=1, minute=30),
+    },
+    "nightly-shariah-screen": {
+        "task": "app.worker.nightly_shariah_screen",
+        "schedule": crontab(hour=2, minute=0),
+    },
+    "nightly-sec-quality-backfill": {
+        "task": "app.worker.nightly_sec_quality_backfill",
+        "schedule": crontab(hour=3, minute=0),
+    },
+}
+if get_settings().ai_agents:
+    beat_schedule["ai-agents-sync"] = {
+        "task": "app.worker.run_ai_agents",
+        "schedule": timedelta(minutes=30),
+    }
 app.conf.update(
     timezone="UTC",
     task_acks_late=True,
     worker_prefetch_multiplier=1,
-    beat_schedule={
-        "nightly-drift": {
-            "task": "app.worker.nightly_drift",
-            "schedule": crontab(hour=1, minute=30),
-        },
-        "nightly-shariah-screen": {
-            "task": "app.worker.nightly_shariah_screen",
-            "schedule": crontab(hour=2, minute=0),
-        },
-        "nightly-sec-quality-backfill": {
-            "task": "app.worker.nightly_sec_quality_backfill",
-            "schedule": crontab(hour=3, minute=0),
-        },
-    },
+    task_routes={"app.worker.run_ai_agents": {"queue": "ai"}},
+    beat_schedule=beat_schedule,
 )
 DEPLOYED = ("shadow", "canary", "live")
 AGENT_PERIODS = 252
@@ -176,6 +202,7 @@ def adwin_changes(path: Path = DRIFT_PATH, since: timedelta = timedelta(days=1))
 def nightly_drift() -> int:
     """Measure drift of every deployed strategy and model and write it to model_drift."""
     STRATEGIES.refresh()
+    now = datetime.now(UTC)
     sources = drift.DriftSources(
         deployed=deployed,
         replay_gap=replay_gap,
@@ -184,13 +211,12 @@ def nightly_drift() -> int:
         model_returns=model_returns,
         model_decisions=model_decisions,
         adwin_changes=adwin_changes,
+        retrain=lambda subject: ai_tasks.request_drift_retrain(subject, observed_on=now.date()),
         expected_sharpe=expected_sharpe,
         calibrations=calibrations,
     )
     with transaction() as connection:
-        found = drift.nightly(
-            connection, sources, get_settings().strategy_min_sharpe, datetime.now(UTC)
-        )
+        found = drift.nightly(connection, sources, get_settings().strategy_min_sharpe, now)
     logger.info("Drift: %d measurements", len(found))
     return len(found)
 
@@ -250,35 +276,92 @@ def screen_symbols_from_eodhd(
     return screened
 
 
+def shariah_universe(
+    connection: Connection,
+    settings: Settings,
+    *,
+    include_broker_positions: bool = True,
+) -> set[str]:
+    """Collect the full Shariah screening universe: stream, strategies, compliance, and holdings."""
+    symbols: set[str] = {
+        *{s.strip().upper() for s in settings.stream_symbols if s and s.strip()},
+        *(
+            symbol.strip().upper()
+            for spec in STRATEGIES.values()
+            for symbol in spec.universe
+            if symbol and symbol.strip()
+        ),
+    }
+    symbols.update(
+        str(row.symbol).strip().upper()
+        for row in connection.execute(sa.select(compliance.c.symbol)).all()
+        if row.symbol
+    )
+    for row in connection.execute(sa.select(node_positions.c.instrument_id)).all():
+        instrument = str(row.instrument_id or "").strip().upper()
+        if not instrument:
+            continue
+        ticker = instrument.rsplit(".", 1)[0]
+        symbols.add(symbol_of(ticker, "crypto" if "/" in ticker else "us_equity"))
+    if include_broker_positions:
+        try:
+            for position in portfolio.list_positions(get_trading_client()):
+                symbols.add(symbol_of(position.symbol, position.asset_class).upper())
+        except Exception as exc:
+            logger.debug("Broker positions unavailable during Shariah universe collection: %s", exc)
+    return symbols
+
+
+def screen_universe(
+    connection: Connection,
+    symbols: Iterable[str],
+    *,
+    settings: Settings | None = None,
+    standard: StandardName = "AAOIFI_21",
+    as_of: date | None = None,
+    http: httpx.Client | None = None,
+    sec_http: httpx.Client | None = None,
+    eodhd_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
+    stocks: Any = None,
+    lists_dir: Path | None = None,
+    pause: float | None = None,
+) -> int:
+    """Screen a mixed universe via primary sources (SEC EDGAR, certified ETFs, spot crypto)."""
+    summary = sources.screen_universe(
+        connection,
+        symbols,
+        settings=settings,
+        standard=standard,
+        as_of=as_of,
+        http=http,
+        sec_http=sec_http,
+        eodhd_fetcher=eodhd_fetcher,
+        stocks=stocks,
+        lists_dir=lists_dir,
+        pause=sources.SEC_PAUSE if pause is None else pause,
+    )
+    return summary.screened
+
+
 @app.task(name="app.worker.nightly_shariah_screen")  # type: ignore[untyped-decorator]
 def nightly_shariah_screen() -> int:
-    """Nightly EODHD fundamentals screening into `compliance_verdicts` and `compliance`."""
+    """Nightly primary-source Shariah screening into `compliance_verdicts` and `compliance`."""
     settings = get_settings()
-    api_key = settings.eodhd_api_key
-    if not api_key:
-        logger.info("Skipping nightly Shariah fundamentals screen: EODHD_API_KEY unset")
-        return 0
     STRATEGIES.refresh()
-    symbols = {
-        *settings.stream_symbols,
-        *(symbol for spec in STRATEGIES.values() for symbol in spec.universe),
-    }
     with transaction() as connection:
-        symbols.update(
-            row.symbol for row in connection.execute(sa.select(compliance.c.symbol)).all()
+        symbols = shariah_universe(connection, settings)
+    try:
+        stock_client = get_stock_data_client()
+    except Exception:
+        stock_client = None
+    with transaction() as connection:
+        count = screen_universe(
+            connection,
+            symbols,
+            settings=settings,
+            stocks=stock_client,
         )
-
-    def fetch_payload(symbol: str) -> Mapping[str, Any]:
-        url = f"https://eodhd.com/api/fundamentals/{symbol}.US"
-        with httpx.Client(timeout=30.0) as http:
-            response = http.get(url, params={"api_token": api_key, "fmt": "json"})
-            response.raise_for_status()
-            data: Any = response.json()
-            return data if isinstance(data, Mapping) else {}
-
-    with transaction() as connection:
-        count = screen_symbols_from_eodhd(connection, symbols, fetch_payload)
-    logger.info("Shariah fundamentals screen: %d symbols updated", count)
+    logger.info("Shariah primary-source screen: %d/%d symbols updated", count, len(symbols))
     return count
 
 

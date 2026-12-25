@@ -80,9 +80,19 @@ class AlpacaDataClient(MarketDataClient):
             self._handle_instrument(instrument)
 
     async def _disconnect(self) -> None:
-        for feed in self._feeds.values():
-            await asyncio.to_thread(feed.thread.stop)
-        self._feeds.clear()
+        if not self._feeds:
+            return
+        feeds = list(self._feeds.values())
+        try:
+            results = await asyncio.gather(
+                *(asyncio.to_thread(feed.thread.stop) for feed in feeds),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, Exception):
+                    self._log.warning(f"Error stopping data stream: {result}")
+        finally:
+            self._feeds.clear()
 
     def _feed(self, crypto: bool) -> DataFeedThread:
         if crypto not in self._feeds:

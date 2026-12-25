@@ -132,6 +132,7 @@ def read_execution_trace(
 
 @router.get("/readiness")
 def read_readiness(automation: Scheduler, request: Request) -> readiness.Readiness:
+    from app.features.compliance.service import symbol_of
     from app.features.portfolio.service import get_account, list_positions
 
     now = datetime.now(UTC)
@@ -148,7 +149,7 @@ def read_readiness(automation: Scheduler, request: Request) -> readiness.Readine
         account = get_account(automation.trading, automation.settings.alpaca_paper)
         blocked = account.trading_blocked
         positions = list_positions(automation.trading)
-        symbols.update(position.symbol for position in positions)
+        symbols.update(symbol_of(position.symbol, position.asset_class) for position in positions)
         violation = account.cash < 0 or any(
             position.qty < 0 or position.side.lower() == "short" for position in positions
         )

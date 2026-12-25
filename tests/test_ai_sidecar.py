@@ -121,6 +121,9 @@ def test_a_trained_agent_is_kept_and_then_followed_day_by_day(tmp_path: Path) ->
     base = {"algorithm": "ppo", "cost": COST}
     trained = ask("ai_train", {**base, "seed": 1, "timesteps": 300, "lookback": 300, **paths}, data)
     assert trained["days"] == 300 and trained["last"] == days[-1] and trained["assets"] == ASSETS
+    assert isinstance(trained["oos_sharpe"], float)
+    assert trained["oos_first"] and trained["oos_last"] == days[-1]
+    assert trained["first"] < trained["oos_first"] < trained["oos_last"]
     scaler = json.loads(Path(paths["scaler_path"]).read_text())
     assert len(scaler["columns"]) == 12 * len(ASSETS) and set(scaler) == {"mean", "std", "columns"}
 

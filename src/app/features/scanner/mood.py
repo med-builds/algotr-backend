@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from app.features.scanner.news import NewsRepository
-from app.features.scanner.sentiment import MODEL
+from app.features.scanner.sentiment import active_model_id
 
 EXCHANGE = ZoneInfo("America/New_York")
 CLOSE = time(16, 0)
@@ -32,7 +32,7 @@ def gate_weights(spread: pd.Series, tau: float | None) -> pd.Series:
 
 
 def tau_of(news: NewsRepository) -> float | None:
-    return news.sentiment_gate_tau(MODEL)
+    return news.sentiment_gate_tau(active_model_id())
 
 
 def scored(
@@ -40,7 +40,7 @@ def scored(
 ) -> pd.DataFrame:
     """Every scored headline tagged to `symbols`, once each, with the session it informs and
     the weight the uncertainty gate gives its score."""
-    rows = news.scored_headlines(MODEL, symbols, start, end)
+    rows = news.scored_headlines(active_model_id(), symbols, start, end)
     frame = pd.DataFrame(rows, columns=["id", "created", "score", "risk", "uncertainty"])
     frame["weight"] = gate_weights(frame["uncertainty"], tau_of(news))
     frame["session"] = [

@@ -1,4 +1,4 @@
-"""Fetches the pinned FinBERT and Kronos weights in the background when they are missing."""
+"""Fetches the pinned sentiment model weights in the background when they are missing."""
 
 import asyncio
 import logging
@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 from app.core import sidecar
+from app.core.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,9 @@ async def install_sidecar() -> bool:
     logger.info("Building the FinRL environment")
     return await run(
         [uv, "venv", "--python", "3.13", "--allow-existing", str(sidecar.SIDECAR / ".venv")]
-    ) and await run([uv, "pip", "install", "--python", python, "-r", requirements])
+    ) and await run(
+        [uv, "pip", "install", "--torch-backend", "cpu", "--python", python, "-r", requirements]
+    )
 
 
 async def ensure(folders: dict[str, Path]) -> None:
@@ -58,4 +61,8 @@ async def ensure(folders: dict[str, Path]) -> None:
     for name in names:
         logger.info("Fetching %s", name)
         script = str(sidecar.SIDECAR / FETCHERS[name])
-        await run([str(sidecar.sidecar_python()), script, str(folders[name])])
+        command = [str(sidecar.sidecar_python()), script]
+        if name == "finbert":
+            command.extend(["--repo", get_settings().sentiment_model_repo])
+        command.append(str(folders[name]))
+        await run(command)

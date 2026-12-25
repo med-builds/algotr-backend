@@ -1,5 +1,6 @@
 """Quantitative Intelligence & Evidence-Grounded Diagnostics service."""
 
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import pandas as pd
@@ -20,6 +21,8 @@ from app.quant import attribution, portfolio_engine, regime_engine
 from app.quant.attribution import StressReport
 from app.quant.portfolio_engine import SleeveAllocation
 from app.quant.regime_engine import RegimeSnapshot
+
+RECENT_REJECTION_WINDOW = timedelta(hours=24)
 
 
 class AllocateRequest(BaseModel, frozen=True):
@@ -85,8 +88,11 @@ def stress_for(request: StressRequest, closes: pd.DataFrame) -> StressReport:
     )
 
 
-def collect_evidence(connection: Connection, *, limit: int = 10) -> EvidenceDossier:
-    """Assemble a read-only diagnostic dossier from persisted platform state."""
+def collect_evidence(
+    connection: Connection, *, limit: int = 10, now: datetime | None = None
+) -> EvidenceDossier:
+    """Assemble persisted evidence, limiting rejection alerts to the last 24 hours."""
+    moment = now or datetime.now(UTC)
     state_row = connection.execute(
         sa.select(trading_state.c.halted, trading_state.c.reason)
     ).one_or_none()
@@ -117,7 +123,11 @@ def collect_evidence(connection: Connection, *, limit: int = 10) -> EvidenceDoss
             order_commands.c.status,
             order_commands.c.error,
         )
-        .where(order_commands.c.status.in_(("denied", "failed")))
+        .where(
+            order_commands.c.status.in_(("denied", "failed")),
+            order_commands.c.created >= moment - RECENT_REJECTION_WINDOW,
+            order_commands.c.created <= moment,
+        )
         .order_by(order_commands.c.created.desc())
         .limit(limit)
     ).mappings()

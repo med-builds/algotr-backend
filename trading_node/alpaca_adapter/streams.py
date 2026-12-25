@@ -2,7 +2,7 @@ import threading
 from contextlib import suppress
 from typing import Protocol
 
-STOP_TIMEOUT_SECONDS = 5.0
+STOP_TIMEOUT_SECONDS = 2.0
 
 
 class BlockingStream(Protocol):

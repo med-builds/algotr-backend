@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import numpy as np
@@ -175,6 +175,37 @@ def test_collect_evidence_reads_persisted_state(
     assert body["recent_arbiter"] is None
     assert body["recent_decisions"] == []
     assert isinstance(service.collect_evidence, object)
+
+
+def test_rejection_alerts_expire_after_24_hours_without_removing_history(
+    database: sa.engine.Engine,
+) -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    cutoff = now - timedelta(hours=24)
+    with database.begin() as conn:
+        for created, status in (
+            (cutoff - timedelta(microseconds=1), "denied"),
+            (cutoff, "denied"),
+            (now, "failed"),
+            (now, "pending"),
+            (now + timedelta(seconds=1), "denied"),
+        ):
+            conn.execute(
+                sa.insert(order_commands).values(
+                    id=uuid4(),
+                    kind="submit",
+                    payload={},
+                    source="manual",
+                    created=created,
+                    status=status,
+                )
+            )
+        dossier = service.collect_evidence(conn, now=now)
+        assert [(row["created"], row["status"]) for row in dossier.recent_rejections] == [
+            (now, "failed"),
+            (cutoff, "denied"),
+        ]
+        assert conn.scalar(sa.select(sa.func.count()).select_from(order_commands)) == 5
 
 
 def test_digital_twin_endpoint_returns_report_and_rejects_empty(

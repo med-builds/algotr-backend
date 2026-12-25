@@ -112,8 +112,14 @@ class AlpacaExecutionClient(ExecutionClient):
         self._updates.start()
 
     async def _disconnect(self) -> None:
-        if self._updates is not None:
-            await asyncio.to_thread(self._updates.stop)
+        updates = self._updates
+        if updates is None:
+            return
+        try:
+            await asyncio.to_thread(updates.stop)
+        except Exception as exc:
+            self._log.warning(f"Error stopping trade updates stream: {exc}")
+        finally:
             self._updates = None
 
     async def _refresh_account(self) -> None:

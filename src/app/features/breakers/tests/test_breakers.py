@@ -10,7 +10,7 @@ from sqlalchemy.engine import Engine
 
 from app.bridge import commands as bridge
 from app.core import breakers
-from app.core.tables import autopilot, node_positions, node_reconciliation, node_status
+from app.core.tables import autopilot, model_drift, node_positions, node_reconciliation, node_status
 from app.features.breakers.service import (
     BreakerMonitor,
     Thresholds,
@@ -239,3 +239,79 @@ def test_a_kill_switch_engaged_by_hand_sells_every_position(
     assert made["cancel_all"].source == "kill_switch"
     sold = made["rebalance"].payload["orders"]
     assert sorted(order["symbol"] for order in sold) == ["AAPL", "SPUS"]
+
+
+def test_retrain_drifted_deduplicates_per_finding_and_supports_one_or_two_arg_callbacks(
+    database: Engine,
+) -> None:
+    finding_time = NOW - timedelta(hours=2)
+    with database.begin() as connection:
+        connection.execute(
+            sa.insert(model_drift).values(
+                time=finding_time,
+                subject="ppo",
+                kind="statistical",
+                metric="psi",
+                value=0.4,
+                threshold=0.25,
+                drift_severity="high",
+                detail="PSI high",
+            )
+        )
+
+    # 1-arg callback compatibility + deduplication across repeated hourly calls.
+    one_arg_calls: list[str] = []
+    watcher_one = BreakerMonitor(
+        LIMITS,
+        connection_problems=lambda now: [],
+        stale_feeds=lambda now: [],
+        reconciliation_ok=lambda: True,
+        strategy_returns=lambda name, since: None,
+        equity_history=lambda: pd.Series(dtype=float),
+        holdings=pd.DataFrame,
+        retrain=lambda name: one_arg_calls.append(name),
+    )
+    with database.connect() as connection:
+        assert watcher_one.retrain_drifted(connection, NOW) == ["ppo"]
+        assert watcher_one.retrain_drifted(connection, NOW + timedelta(hours=1)) == []
+    assert one_arg_calls == ["ppo"]
+
+    # Callback accepting observed_on receives finding_time.date() and fires again on newer drift.
+    observed_calls: list[tuple[str, object]] = []
+
+    def two_arg_retrain(name: str, *, observed_on: object = None) -> str:
+        observed_calls.append((name, observed_on))
+        return "ok"
+
+    watcher_two = BreakerMonitor(
+        LIMITS,
+        connection_problems=lambda now: [],
+        stale_feeds=lambda now: [],
+        reconciliation_ok=lambda: True,
+        strategy_returns=lambda name, since: None,
+        equity_history=lambda: pd.Series(dtype=float),
+        holdings=pd.DataFrame,
+        retrain=two_arg_retrain,
+    )
+    with database.connect() as connection:
+        assert watcher_two.retrain_drifted(connection, NOW) == ["ppo"]
+        assert watcher_two.retrain_drifted(connection, NOW + timedelta(hours=1)) == []
+    assert observed_calls == [("ppo", finding_time.date())]
+
+    newer_time = NOW + timedelta(hours=2)
+    with database.begin() as connection:
+        connection.execute(
+            sa.insert(model_drift).values(
+                time=newer_time,
+                subject="ppo",
+                kind="statistical",
+                metric="psi",
+                value=0.45,
+                threshold=0.25,
+                drift_severity="high",
+                detail="PSI still high",
+            )
+        )
+    with database.connect() as connection:
+        assert watcher_two.retrain_drifted(connection, newer_time + timedelta(minutes=5)) == ["ppo"]
+    assert observed_calls == [("ppo", finding_time.date()), ("ppo", newer_time.date())]

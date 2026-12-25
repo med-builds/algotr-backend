@@ -1,7 +1,9 @@
+import asyncio
 from datetime import UTC, date, datetime
 
 import numpy as np
 import pandas as pd
+import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
@@ -146,3 +148,78 @@ def test_a_coin_checked_beside_stocks_keeps_its_weekends(database: Engine) -> No
 
     assert job.run(NOW) == 0
     assert asked == [["BTC/USD"], ["SPUS"]]
+
+
+def test_the_network_is_never_read_inside_a_transaction(database: Engine) -> None:
+    """A hung fetch must not hold table locks: nothing is open while the prices are read."""
+    days = sessions("2026-10-01", "2026-11-20")
+    closes = pd.DataFrame({"SPUS": stock(days), "HLAL": stock(days)})
+    open_during_fetch: list[int] = []
+
+    def prices(names: list[str]) -> history.Prices:
+        with database.connect() as probe:
+            open_during_fetch.append(
+                probe.execute(
+                    sa.text(
+                        "select count(*) from pg_stat_activity where datname = current_database() "
+                        "and pid <> pg_backend_pid() and state = 'idle in transaction'"
+                    )
+                ).scalar_one()
+            )
+        frame = closes[names]
+        return history.Prices(frame, frame)
+
+    DataQualityJob(symbols=lambda: ["HLAL", "SPUS"], prices=prices).run(NOW)
+
+    # The second fetch is the one that would see the first symbol's writes still open.
+    assert open_during_fetch == [0, 0]
+
+
+def test_one_symbol_failing_to_read_does_not_stop_the_others_being_stored(
+    database: Engine,
+) -> None:
+    days = sessions("2026-10-01", "2026-11-20")
+    frames = {"SPUS": stock(days), "HLAL": stock(days)}
+
+    def prices(names: list[str]) -> history.Prices:
+        if names == ["HLAL"]:
+            raise ConnectionError("network down")
+        frame = pd.DataFrame({name: frames[name] for name in names})
+        return history.Prices(frame, frame)
+
+    job = DataQualityJob(symbols=lambda: ["HLAL", "SPUS"], prices=prices)
+
+    with pytest.raises(RuntimeError, match="HLAL"):
+        job.run(NOW)
+
+    with database.connect() as connection:
+        stored = {row.symbol for row in connection.execute(sa.select(daily_bars))}
+    assert stored == {"SPUS"}
+
+
+def test_a_failed_run_is_retried_soon_and_a_good_run_resets_the_count() -> None:
+    async def scenario() -> None:
+        job = DataQualityJob(
+            symbols=lambda: ["SPUS"],
+            prices=lambda names: history.Prices(pd.DataFrame(), pd.DataFrame()),
+        )
+        job.scheduler.start()
+        try:
+
+            def failing(now: datetime | None = None) -> int:
+                raise ConnectionError("network down")
+
+            job.run = failing  # type: ignore[method-assign]
+            await job._run()
+            assert job.failures == 1
+            retry = job.scheduler.get_job("data-quality-retry")
+            assert retry is not None
+            assert 0 < (retry.next_run_time - datetime.now(UTC)).total_seconds() <= 300
+
+            job.run = lambda now=None: 0  # type: ignore[method-assign]
+            await job._run()
+            assert job.failures == 0
+        finally:
+            job.scheduler.shutdown(wait=False)
+
+    asyncio.run(scenario())

@@ -159,6 +159,17 @@ def no_market_proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(proxy, "URL", "http://127.0.0.1:9/factors.zip")
 
 
+@pytest.fixture(autouse=True)
+def isolated_sentiment_repo(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Tests default to pinned ProsusAI/finbert regardless of local `.env`."""
+    from app.features.scanner import sentiment
+
+    monkeypatch.setenv("SENTIMENT_MODEL_REPO", sentiment.REPO)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 def test_database_url() -> str:
     """The test database beside the real one; never the database the app trades from."""
     url = sa.engine.make_url(get_settings().database_url)

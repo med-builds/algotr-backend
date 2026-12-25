@@ -128,3 +128,24 @@ def test_the_health_states_are_served(client: TestClient, database: Engine) -> N
         )
     [found] = client.get("/models/health").json()
     assert (found["subject"], found["failure_type"], found["factor"]) == ("rule", "technical", 0.0)
+
+
+def test_latest_with_times_returns_worst_severity_and_latest_tie_timestamp(
+    database: Engine,
+) -> None:
+    older = NOW - timedelta(hours=4)
+    newer = NOW - timedelta(hours=1)
+    with database.begin() as connection:
+        drift.write(connection, [finding("ppo", "statistical", "high", "first high")], older)
+        drift.write(connection, [finding("ppo", "statistical", "high", "later high")], newer)
+        drift.write(connection, [finding("ppo", "statistical", "medium", "later medium")], NOW)
+        drift.write(connection, [finding("sac", "statistical", "medium", "medium")], older)
+
+    with database.connect() as connection:
+        plain = drift.latest(connection, NOW - timedelta(days=1))
+        timed = drift.latest_with_times(connection, NOW - timedelta(days=1))
+
+    assert plain["ppo"][0] == "high"
+    assert plain["sac"] == ("medium", "medium")
+    assert timed["ppo"] == ("high", "later high", newer)
+    assert timed["sac"] == ("medium", "medium", older)

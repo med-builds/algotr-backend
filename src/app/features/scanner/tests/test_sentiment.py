@@ -407,3 +407,146 @@ def test_assert_model_license_blocks_noncommercial_weights_in_production() -> No
 def test_configured_repo_cannot_bypass_pinned_finbert_license() -> None:
     with pytest.raises(RuntimeError, match="does not select a different artifact"):
         sentiment.assert_pinned_finbert_license("commercial/fin-encoder", environment="production")
+
+
+def test_commercial_pinned_model_is_allowed_in_production_and_hashes_match_fetcher() -> None:
+    import importlib.util
+
+    commercial_repo = "mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis"
+    sentiment.assert_pinned_finbert_license(commercial_repo, environment="production")
+    with pytest.raises(RuntimeError, match="CC BY-NC-SA 4.0"):
+        sentiment.assert_pinned_finbert_license("ProsusAI/finbert", environment="production")
+
+    spec = importlib.util.spec_from_file_location("fetch_finbert", "finrl_sidecar/fetch_finbert.py")
+    assert spec is not None and spec.loader is not None
+    fetcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fetcher)
+    assert set(fetcher.PINNED_MODELS) == set(sentiment.PINNED_MODELS)
+    for repo, model in sentiment.PINNED_MODELS.items():
+        assert fetcher.PINNED_MODELS[repo]["revision"] == model.revision
+        assert fetcher.PINNED_MODELS[repo]["files"] == model.files
+
+
+def test_active_sentiment_helpers_and_consumers_follow_commercial_repo(
+    news: NewsStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    database: Any,
+) -> None:
+    from app.core import registry
+    from app.core.settings import get_settings
+    from app.features.models import router as models_router
+    from app.features.scanner import mood
+
+    commercial_repo = "mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis"
+    commercial_spec = sentiment.PINNED_MODELS[commercial_repo]
+    monkeypatch.setenv("SENTIMENT_MODEL_REPO", commercial_repo)
+    get_settings.cache_clear()
+    try:
+        assert sentiment.active_spec() == commercial_spec
+        assert sentiment.active_model_id() == commercial_spec.model_id
+        assert sentiment.active_model_dir() == Path("data/models/sentiment-commercial")
+
+        run = Runner(reply(revision=commercial_spec.revision))
+        batch = sentiment.finbert(["x"], run)
+        assert batch.model == commercial_spec.model_id
+        assert Path(run.calls[0][1]["model_dir"]).name == "sentiment-commercial"
+
+        model_folder = tmp_path / "sentiment-commercial"
+        model_folder.mkdir()
+        monkeypatch.setattr(sentiment, "active_model_dir", lambda: model_folder)
+        monkeypatch.setattr(sidecar, "available", lambda: True)
+        assert not sentiment.ready()
+        (model_folder / "model.safetensors").write_text("weights")
+        assert sentiment.ready()
+
+        first = datetime(2026, 11, 2, 14, 0, tzinfo=UTC)
+        news.add(
+            [
+                {
+                    **article(1, "Acme Beats", ["ACME"], timedelta(0)),
+                    "created_at": first.isoformat(),
+                }
+            ]
+        )
+
+        def commercial_classify(texts: list[str]) -> Batch:
+            return Batch(commercial_spec.model_id, [POSITIVE] * len(texts), [0.01] * len(texts))
+
+        monkeypatch.setattr(sentiment, "MIN_GATE_SAMPLE", 1)
+        sc = Scorer(news, commercial_classify, lambda: True, lambda: CLOCK)
+        assert sc.score_new() == 1
+        assert sc.status().model == commercial_spec.model_id
+        assert mood.tau_of(news) == pytest.approx(0.01)
+        scored_df = mood.scored(
+            news, ["ACME"], first - timedelta(days=1), first + timedelta(days=1)
+        )
+        assert len(scored_df) == 1
+
+        registered = models_router.register_finbert()
+        assert registered.model_id == commercial_spec.model_id
+        assert registered.deployment_stage == "production"
+        with database.connect() as conn:
+            assert registry.productions(conn)["finbert"] == commercial_spec.model_id
+    finally:
+        monkeypatch.delenv("SENTIMENT_MODEL_REPO", raising=False)
+        get_settings.cache_clear()
+
+
+def test_fetch_finbert_supports_repo_flag_and_verifies_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import importlib.util
+    import json
+    import types
+
+    commercial_repo = "mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis"
+    fake_contents = {
+        "model.safetensors": b"weights",
+        "config.json": b"{}",
+        "tokenizer.json": b"{}",
+        "tokenizer_config.json": b"{}",
+        "special_tokens_map.json": b"{}",
+        "vocab.json": b"{}",
+        "merges.txt": b"merges",
+    }
+    fake_hashes = {
+        name: hashlib.sha256(payload).hexdigest() for name, payload in fake_contents.items()
+    }
+    fake_hf = types.ModuleType("huggingface_hub")
+
+    def fake_download(repo: str, filename: str, *, revision: str, local_dir: Path) -> str:
+        out = Path(local_dir) / filename
+        out.write_bytes(fake_contents[filename])
+        return str(out)
+
+    fake_hf.hf_hub_download = fake_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", fake_hf)
+
+    spec = importlib.util.spec_from_file_location("fetch_finbert", "finrl_sidecar/fetch_finbert.py")
+    assert spec is not None and spec.loader is not None
+    fetcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fetcher)
+    monkeypatch.setitem(
+        fetcher.PINNED_MODELS,
+        commercial_repo,
+        {"revision": "ae0eab9ad336d7d548e0efe394b07c04bcaf6e91", "files": fake_hashes},
+    )
+
+    parsed = fetcher.parse_args(["--repo", commercial_repo, str(tmp_path / "ok")])
+    assert parsed.repo == commercial_repo
+    fetcher.main(parsed.target, repo=parsed.repo)
+    rev_data = json.loads((tmp_path / "ok" / "revision.json").read_text())
+    assert rev_data["repo"] == commercial_repo
+    assert rev_data["sha256"] == fake_hashes
+
+    bad_hashes = {**fake_hashes, "config.json": "0" * 64}
+    monkeypatch.setitem(
+        fetcher.PINNED_MODELS,
+        commercial_repo,
+        {"revision": "ae0eab9ad336d7d548e0efe394b07c04bcaf6e91", "files": bad_hashes},
+    )
+    with pytest.raises(SystemExit, match="config.json does not match"):
+        fetcher.main(str(tmp_path / "bad"), repo=commercial_repo)
+    assert not (tmp_path / "bad" / "config.json").exists()

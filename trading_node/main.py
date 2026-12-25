@@ -1,6 +1,10 @@
+import asyncio
 import logging
 import os
+import signal
 import socket
+from contextlib import suppress
+from types import FrameType
 from typing import cast
 
 import redis
@@ -47,6 +51,46 @@ def validate(settings: Settings) -> None:
     logger.info("NODE_MODE=validate: nothing connects or trades; set NODE_MODE=live to run")
 
 
+async def run_node(node: LiveNode) -> None:
+    """Run `node` on the event loop until stopped by SIGTERM or SIGINT."""
+    handle = node.handle()
+    loop = asyncio.get_running_loop()
+    stopping = False
+    registered: list[signal.Signals] = []
+    previous: dict[signal.Signals, object] = {}
+
+    def request_stop(sig_name: str) -> None:
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        logger.info("Received %s; stopping trading node...", sig_name)
+        handle.stop()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, request_stop, sig.name)
+            registered.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            with suppress(OSError, RuntimeError, ValueError):
+                previous[sig] = signal.getsignal(sig)
+
+                def on_signal(_signum: int, _frame: FrameType | None, name: str = sig.name) -> None:
+                    loop.call_soon_threadsafe(request_stop, name)
+
+                signal.signal(sig, on_signal)
+
+    try:
+        await node.run_async()
+    finally:
+        for sig in registered:
+            with suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(sig)
+        for sig, handler in previous.items():
+            with suppress(OSError, RuntimeError, ValueError, TypeError):
+                signal.signal(sig, handler)  # type: ignore[arg-type]
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     truststore.inject_into_ssl()
@@ -86,7 +130,7 @@ def main() -> None:
         node = cast(
             LiveNode, factory(settings, engine(), writer, name, sorted(instruments, key=str))
         )
-        node.run()
+        asyncio.run(run_node(node))
     finally:
         try:
             if node is not None:

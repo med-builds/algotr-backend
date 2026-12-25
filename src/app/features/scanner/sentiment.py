@@ -4,6 +4,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Collection
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -11,19 +12,106 @@ from typing import NamedTuple, Protocol
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core import sidecar
+from app.core.settings import get_settings
 from app.features.scanner import headlines
 from app.features.scanner.headlines import Event
 from app.features.scanner.news import Headline, NewsRepository, NewsStore, Sentiment
 
 logger = logging.getLogger(__name__)
 
-MODEL_DIR = Path("data/models/finbert")
+
+@dataclass(frozen=True)
+class PinnedSentimentModel:
+    repo: str
+    revision: str
+    license: str
+    commercial: bool
+    folder: Path
+    files: dict[str, str]
+
+    @property
+    def model_id(self) -> str:
+        return f"{self.repo}@{self.revision[:7]}"
+
+
+PINNED_MODELS: dict[str, PinnedSentimentModel] = {
+    "ProsusAI/finbert": PinnedSentimentModel(
+        repo="ProsusAI/finbert",
+        revision="0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031",
+        license="CC BY-NC-SA 4.0",
+        commercial=False,
+        folder=Path("data/models/finbert"),
+        files={
+            "model.safetensors": "e5897858ff819aad7629b96ce521ae5477952d03634ef5dd30ed2d76357a9f00",
+            "config.json": "f6449ddda85eb726207a40be59c0cd3bd4b142ccb27298d5e45f9ae3396b1abe",
+            "vocab.txt": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+            "tokenizer_config.json": (
+                "ffc7913f6084b138dad68de5a0c2f0ee25ac983709260901e01f53be5796b9d9"
+            ),
+            "special_tokens_map.json": (
+                "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3"
+            ),
+        },
+    ),
+    "mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis": PinnedSentimentModel(
+        repo="mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis",
+        revision="ae0eab9ad336d7d548e0efe394b07c04bcaf6e91",
+        license="Apache-2.0",
+        commercial=True,
+        folder=Path("data/models/sentiment-commercial"),
+        files={
+            "model.safetensors": "c0b61385e4482edd179b69042c014dcb53a79431784f34a0171f5d43b092feaa",
+            "config.json": "c4128a9b546f4ea50590ca60db1e2bbadfd3726b8e1e70441be1b741a1083a72",
+            "tokenizer.json": "6f95e8747d56797c00cb088bedbfac0a7b7d84d1d4a7503f0507c568c4ba583b",
+            "tokenizer_config.json": (
+                "5066b57002ab15418f3472aa53a8b083878f84050e8153ba62b9d40e10651a4c"
+            ),
+            "special_tokens_map.json": (
+                "378eb3bf733eb16e65792d7e3fda5b8a4631387ca04d2015199c4d4f22ae554d"
+            ),
+            "vocab.json": "ed19656ea1707df69134c4af35c8ceda2cc9860bf2c3495026153a133670ab5e",
+            "merges.txt": "fe36cab26d4f4421ed725e10a2e9ddb7f799449c603a96e7f29b5a3c82a95862",
+        },
+    ),
+}
+
 REPO = "ProsusAI/finbert"
-NONCOMMERCIAL_REPOS = frozenset({"ProsusAI/finbert"})
-REVISION = "0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031"
+REVISION = PINNED_MODELS[REPO].revision
+MODEL_DIR = PINNED_MODELS[REPO].folder
+NONCOMMERCIAL_REPOS = frozenset(repo for repo, spec in PINNED_MODELS.items() if not spec.commercial)
+
+
+def spec_for(repo: str | None = None) -> PinnedSentimentModel:
+    """Return the pinned sentiment model metadata for `repo`, refusing unpinned repos."""
+    name = (repo or REPO).strip()
+    if name not in PINNED_MODELS:
+        pinned = ", ".join(sorted(PINNED_MODELS))
+        raise RuntimeError(
+            f"SENTIMENT_MODEL_REPO={name!r} does not select a different artifact; "
+            f"only pinned sentiment models are allowed ({pinned}). Use the offline challenger lab."
+        )
+    return PINNED_MODELS[name]
+
+
+def active_spec() -> PinnedSentimentModel:
+    """Return the pinned sentiment model selected by `SENTIMENT_MODEL_REPO`."""
+    try:
+        configured = get_settings().sentiment_model_repo
+    except Exception:
+        configured = REPO
+    return spec_for(configured)
+
+
+def active_model_id() -> str:
+    return active_spec().model_id
+
+
+def active_model_dir() -> Path:
+    spec = active_spec()
+    return MODEL_DIR if spec.repo == REPO else spec.folder
 
 
 def assert_model_license(
@@ -33,9 +121,12 @@ def assert_model_license(
     allow_noncommercial: bool = False,
 ) -> None:
     """Refuse non-commercial sentiment weights (e.g. CC BY-NC-SA 4.0) in production."""
-    if environment == "production" and repo in NONCOMMERCIAL_REPOS and not allow_noncommercial:
+    spec = PINNED_MODELS.get(repo)
+    is_noncommercial = (not spec.commercial) if spec is not None else (repo in NONCOMMERCIAL_REPOS)
+    if environment == "production" and is_noncommercial and not allow_noncommercial:
+        license_name = spec.license if spec is not None else "non-commercial"
         raise RuntimeError(
-            f"{repo} weights are CC BY-NC-SA 4.0 (non-commercial) and cannot run in production; "
+            f"{repo} weights are {license_name} (non-commercial) and cannot run in production; "
             "set SENTIMENT_MODEL_REPO to a commercially licensed model."
         )
 
@@ -43,16 +134,14 @@ def assert_model_license(
 def assert_pinned_finbert_license(
     configured_repo: str, *, environment: str, allow_noncommercial: bool = False
 ) -> None:
-    """The scanner always loads pinned FinBERT; changing its setting does not change weights."""
-    if configured_repo != REPO:
-        raise RuntimeError(
-            "SENTIMENT_MODEL_REPO does not select a different artifact yet; "
-            "the scanner is pinned to ProsusAI/finbert. Use the offline challenger lab."
-        )
-    assert_model_license(REPO, environment=environment, allow_noncommercial=allow_noncommercial)
+    """Require `SENTIMENT_MODEL_REPO` to name a pinned artifact and satisfy licensing."""
+    spec = spec_for(configured_repo)
+    assert_model_license(
+        spec.repo, environment=environment, allow_noncommercial=allow_noncommercial
+    )
 
 
-MODEL = f"{REPO}@{REVISION[:7]}"
+MODEL = PINNED_MODELS[REPO].model_id
 FALLBACK_BELOW = 0.8
 CHUNK = 2000
 BATCH = 64
@@ -125,7 +214,7 @@ Classify = Callable[[list[str]], Batch]
 
 class SentimentStatus(BaseModel):
     enabled: bool = False
-    model: str = MODEL
+    model: str = Field(default_factory=active_model_id)
     scored: int = 0
     backlog: int = 0
     below: float | None = None
@@ -171,27 +260,36 @@ def record(
     )
 
 
-def finbert(texts: list[str], run: RunJob = sidecar.run_job, folder: Path = MODEL_DIR) -> Batch:
-    """Score `texts` with FinBERT in the sidecar, with the score's spread over five dropout
-    passes; weights other than the pinned ones are refused."""
-    params = {"model_dir": str(folder.resolve()), "batch": BATCH, "passes": PASSES}
+def finbert(
+    texts: list[str],
+    run: RunJob = sidecar.run_job,
+    folder: Path | None = None,
+    *,
+    model_spec: PinnedSentimentModel | None = None,
+) -> Batch:
+    """Score `texts` with the active pinned sentiment model in the sidecar, with the score's
+    spread over five dropout passes; weights other than the pinned ones are refused."""
+    spec = model_spec or active_spec()
+    target = folder if folder is not None else active_model_dir()
+    params = {"model_dir": str(target.resolve()), "batch": BATCH, "passes": PASSES}
     outcome = run("sentiment", params, {"data": pd.DataFrame({"text": texts})}, timeout=TIMEOUT)
     if outcome.status != "ok" or outcome.data is None:
         raise SentimentError(outcome.error or "The sidecar returned nothing")
     found = outcome.data
-    if found["revision"] != REVISION:
-        raise SentimentError(f"FinBERT {found['revision'][:7]} ran; {REVISION[:7]} is pinned")
+    if found["revision"] != spec.revision:
+        raise SentimentError(f"FinBERT {found['revision'][:7]} ran; {spec.revision[:7]} is pinned")
     order = [found["labels"].index(name) for name in ("positive", "negative", "neutral")]
     return Batch(
-        MODEL,
+        spec.model_id,
         [(row[order[0]], row[order[1]], row[order[2]]) for row in found["probabilities"]],
         found.get("uncertainty"),
     )
 
 
-def ready() -> bool:
-    """Whether the sidecar is set up and holds the FinBERT weights."""
-    return sidecar.available() and (MODEL_DIR / "model.safetensors").exists()
+def ready(folder: Path | None = None) -> bool:
+    """Whether the sidecar is set up and holds the active sentiment model weights."""
+    target = folder if folder is not None else active_model_dir()
+    return sidecar.available() and (target / "model.safetensors").exists()
 
 
 class SentimentStore:
@@ -245,29 +343,32 @@ class SentimentStore:
                 ],
             )
 
-    def unmeasured(self, limit: int, model: str = MODEL) -> list[tuple[str, str]]:
+    def unmeasured(self, limit: int, model: str | None = None) -> list[tuple[str, str]]:
         """Texts scored before their uncertainty was measured: a headline for each."""
+        target = model if model is not None else active_model_id()
         with closing(self.connect()) as connection:
-            rows = connection.execute(UNMEASURED, (model, limit)).fetchall()
+            rows = connection.execute(UNMEASURED, (target, limit)).fetchall()
         return [(row["text_hash"], row["headline"]) for row in rows]
 
-    def measured(self, spreads: dict[str, float], model: str = MODEL) -> None:
+    def measured(self, spreads: dict[str, float], model: str | None = None) -> None:
+        target = model if model is not None else active_model_id()
         with closing(self.connect()) as connection, connection:
             connection.executemany(
                 "UPDATE sentiment_cache SET uncertainty = ? WHERE text_hash = ? AND model = ?",
-                [(value, key, model) for key, value in spreads.items()],
+                [(value, key, target) for key, value in spreads.items()],
             )
 
-    def calibrate(self, now: datetime, model: str = MODEL) -> float | None:
+    def calibrate(self, now: datetime, model: str | None = None) -> float | None:
         """The gate's threshold: the spread below which OPEN_RATE of past measured headlines
         (processed <= now) fall, avoiding look-ahead threshold leakage into historical tests."""
+        target = model if model is not None else active_model_id()
         with closing(self.connect()) as connection, connection:
             values = [
                 row[0]
                 for row in connection.execute(
                     "SELECT uncertainty FROM sentiment_cache "
                     "WHERE model = ? AND uncertainty IS NOT NULL AND processed <= ?",
-                    (model, now.isoformat()),
+                    (target, now.isoformat()),
                 )
             ]
             if len(values) < MIN_GATE_SAMPLE:
@@ -275,14 +376,15 @@ class SentimentStore:
             tau = float(np.quantile(values, OPEN_RATE))
             connection.execute(
                 "INSERT OR REPLACE INTO sentiment_gate VALUES (?, ?, ?, ?, ?)",
-                (model, tau, OPEN_RATE, len(values), now.isoformat()),
+                (target, tau, OPEN_RATE, len(values), now.isoformat()),
             )
         return tau
 
-    def gate(self, model: str = MODEL) -> float | None:
+    def gate(self, model: str | None = None) -> float | None:
+        target = model if model is not None else active_model_id()
         with closing(self.connect()) as connection:
             row = connection.execute(
-                "SELECT tau FROM sentiment_gate WHERE model = ?", (model,)
+                "SELECT tau FROM sentiment_gate WHERE model = ?", (target,)
             ).fetchone()
         return None if row is None else float(row[0])
 
@@ -332,13 +434,13 @@ class SentimentRepository(Protocol):
 
     def add(self, records: list[Sentiment]) -> None: ...
 
-    def unmeasured(self, limit: int, model: str = MODEL) -> list[tuple[str, str]]: ...
+    def unmeasured(self, limit: int, model: str | None = None) -> list[tuple[str, str]]: ...
 
-    def measured(self, spreads: dict[str, float], model: str = MODEL) -> None: ...
+    def measured(self, spreads: dict[str, float], model: str | None = None) -> None: ...
 
-    def calibrate(self, now: datetime, model: str = MODEL) -> float | None: ...
+    def calibrate(self, now: datetime, model: str | None = None) -> float | None: ...
 
-    def gate(self, model: str = MODEL) -> float | None: ...
+    def gate(self, model: str | None = None) -> float | None: ...
 
     def link(self, links: dict[int, str]) -> None: ...
 
@@ -355,6 +457,7 @@ class Scorer:
         usable: Callable[[], bool] = ready,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         store: SentimentRepository | None = None,
+        model: str | None = None,
     ) -> None:
         if store is not None:
             self.store: SentimentRepository = store
@@ -367,11 +470,16 @@ class Scorer:
         self.clock = clock
         self.lock = Lock()
         self.error: str | None = None
+        self._model = model
+
+    @property
+    def model(self) -> str:
+        return self._model if self._model is not None else active_model_id()
 
     def chunk(self, pending: list[tuple[int, str]]) -> None:
         """Score the headlines whose text has no record, and link every one of them to its text."""
         hashes = {article: digest(text) for article, text in pending}
-        known = self.store.cached(set(hashes.values()), MODEL)
+        known = self.store.cached(set(hashes.values()), self.model)
         fresh = {
             hashes[article]: text.strip()
             for article, text in pending
@@ -396,15 +504,16 @@ class Scorer:
     def measure(self, limit: int = CHUNK) -> int:
         """Measure the uncertainty of up to `limit` texts scored before it was kept, then set
         the gate's threshold again; how many were measured."""
-        pending = self.store.unmeasured(limit)
+        pending = self.store.unmeasured(limit, self.model)
         if pending:
             batch = self.classify([text.strip() for _, text in pending])
             if batch.uncertainty is None:
                 raise SentimentError("The sidecar measured no uncertainty")
             self.store.measured(
-                dict(zip([key for key, _ in pending], batch.uncertainty, strict=True))
+                dict(zip([key for key, _ in pending], batch.uncertainty, strict=True)),
+                self.model,
             )
-        self.store.calibrate(self.clock())
+        self.store.calibrate(self.clock(), self.model)
         return len(pending)
 
     def score_new(self) -> int:
@@ -417,7 +526,7 @@ class Scorer:
                 self.chunk(pending)
                 done += len(pending)
             if done:
-                self.store.calibrate(self.clock())
+                self.store.calibrate(self.clock(), self.model)
             self.error = None
         except Exception as exc:
             logger.exception("Sentiment scoring failed")
@@ -428,16 +537,18 @@ class Scorer:
 
     def attach(self, items: list[Headline]) -> list[Headline]:
         """The headlines with their sentiment record, where there is one."""
-        found = self.store.cached({digest(item.headline) for item in items}, MODEL)
+        found = self.store.cached({digest(item.headline) for item in items}, self.model)
         return [
             item.model_copy(update={"sentiment": found.get(digest(item.headline))})
             for item in items
         ]
 
     def status(self) -> SentimentStatus:
-        scored, backlog, below, last = self.store.counts(MODEL)
+        model = self.model
+        scored, backlog, below, last = self.store.counts(model)
         return SentimentStatus(
             enabled=self.usable(),
+            model=model,
             scored=scored,
             backlog=backlog,
             below=below,

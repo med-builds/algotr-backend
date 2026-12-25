@@ -1,7 +1,13 @@
 import asyncio
+import contextlib
+import fcntl
 import hashlib
+import json
 import logging
-from collections.abc import Callable
+import os
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -14,10 +20,18 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from pydantic import BaseModel
 
-from app.core import audit, sidecar
+from app.core import audit, feature_store, sidecar
 from app.core.agents import MarketMood
 from app.core.drift import ReturnStream
-from app.features.systematic import ensemble, explanations, judging, model_registry, regimes
+from app.features.systematic import (
+    backtest,
+    ensemble,
+    explanations,
+    judging,
+    model_registry,
+    regimes,
+    signals,
+)
 from app.features.systematic.catalog import STRATEGIES
 from app.features.systematic.schemas_models import AgentModel as Model
 from app.quant import history
@@ -89,7 +103,8 @@ def feature_version() -> dict[str, str]:
     """The features an agent decides on: the sidecar code that builds them, and the headline
     sentiment version it reads."""
     code = hashlib.sha256(FEATURE_CODE.read_bytes()).hexdigest()[:16]
-    return {"agent_features": code, "sentiment_24h": "v2"}
+    sentiment_version = feature_store.BY_NAME["sentiment_24h"].version
+    return {"agent_features": code, "sentiment_24h": f"v{sentiment_version}"}
 
 
 def admission(
@@ -135,11 +150,9 @@ def admission(
     return checks
 
 
-def head_to_head(challenger: Shadow, champion: Shadow) -> tuple[float, float, int]:
-    """Both books' Sharpe over the sessions both followed."""
-    mine, theirs = series_of(challenger), series_of(champion)
-    days = mine.index.intersection(theirs.index)
-    return judging.sharpe(mine[days]), judging.sharpe(theirs[days]), len(days)
+def head_to_head(challenger: "Challenger", champion: Shadow) -> tuple[float, float, int]:
+    """Compare the same valid forward sessions used by the promotion gate."""
+    return model_registry.forward_comparison(challenger.model, challenger.shadow, champion)
 
 
 def calibration_points(shadow: Shadow, closes: pd.DataFrame) -> tuple[list[float], list[bool]]:
@@ -179,6 +192,7 @@ class Challenger(BaseModel):
 
 class ChallengerStatus(BaseModel):
     version: int
+    trained: date
     days: int
     needed: int
     sharpe: float | None
@@ -191,6 +205,7 @@ class State(BaseModel):
     retrain: list[str] = []
     challengers: dict[str, Challenger] = {}
     trained: dict[str, int] = {}
+    attempted: dict[str, date] = {}
 
 
 class AgentStatus(BaseModel):
@@ -203,6 +218,7 @@ class AgentStatus(BaseModel):
     target: dict[str, float]
     unexplained: int = 0
     challenger: ChallengerStatus | None = None
+    retrain_pending: bool = False
 
 
 class AgentsStatus(BaseModel):
@@ -248,6 +264,7 @@ class AgentDesk:
         root: Path = ROOT,
         run: RunJob = sidecar.run_job,
         today: Callable[[], date] = lambda: datetime.now(UTC).date(),
+        dispatch: Callable[[], object] | None = None,
     ) -> None:
         self.stocks = stocks
         self.crypto = crypto
@@ -256,13 +273,83 @@ class AgentDesk:
         self.root = root
         self.job = run
         self.today = today
+        self.dispatch = dispatch
         self.enabled = False
         self.mood: MarketMood | None = None
         self.busy: str | None = None
         self.blended: tuple[tuple[object, ...], ensemble.Replay] | None = None
         self.lock = Lock()
+        self._cleared_retrain: set[str] = set()
         self.state = self._load()
+        self._state_mtime_ns: tuple[int, int, int] | None = self._current_mtime()
         self.scheduler = AsyncIOScheduler(timezone=UTC)
+
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        self.root.mkdir(parents=True, exist_ok=True)
+        with (self.root / "state.lock").open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _current_mtime(self) -> tuple[int, int, int] | None:
+        try:
+            stat = (self.root / "state.json").stat()
+        except FileNotFoundError:
+            return None
+        return (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+
+    def _reload_under_flock(self) -> None:
+        mtime = self._current_mtime()
+        if mtime is not None and mtime != self._state_mtime_ns:
+            self.state = self._load()
+            self._state_mtime_ns = mtime
+            self.blended = None
+
+    def _reload_locked(self) -> None:
+        with self._file_lock():
+            self._reload_under_flock()
+
+    def _reload_if_changed(self) -> None:
+        if self.lock.acquire(blocking=False):
+            try:
+                self._reload_locked()
+            finally:
+                self.lock.release()
+
+    def _busy_marker(self) -> str | None:
+        try:
+            payload = json.loads((self.root / "busy.json").read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        expires_at = payload.get("expires_at")
+        if isinstance(expires_at, str):
+            try:
+                if datetime.fromisoformat(expires_at) <= datetime.now(UTC):
+                    return None
+            except ValueError:
+                return None
+        value = payload.get("algorithm") or payload.get("status")
+        return str(value) if value else "running"
+
+    def _write_busy(self, algorithm: str) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(UTC)
+        payload = {
+            "status": "running",
+            "algorithm": algorithm,
+            "started_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=TIMEOUT + 600)).isoformat(),
+        }
+        (self.root / "busy.json").write_text(json.dumps(payload))
+
+    def _clear_busy(self) -> None:
+        with contextlib.suppress(OSError):
+            (self.root / "busy.json").unlink(missing_ok=True)
 
     def _load(self) -> State:
         try:
@@ -270,9 +357,42 @@ class AgentDesk:
         except (FileNotFoundError, ValueError):
             return State()
 
-    def _save(self) -> None:
+    def _save_under_flock(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        (self.root / "state.json").write_text(self.state.model_dump_json(indent=2))
+        if (self.root / "state.json").exists():
+            on_disk = self._load()
+            external_retrain = [
+                name for name in on_disk.retrain if name not in self._cleared_retrain
+            ]
+            if external_retrain:
+                self.state.retrain = sorted({*self.state.retrain, *external_retrain})
+        payload = self.state.model_dump_json(indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=self.root,
+                prefix="state.",
+                suffix=".tmp",
+                delete=False,
+                encoding="utf-8",
+            ) as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+                tmp_path = Path(handle.name)
+            os.replace(tmp_path, self.root / "state.json")
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+        self._state_mtime_ns = self._current_mtime()
+        self._cleared_retrain.clear()
+
+    def _save(self) -> None:
+        with self._file_lock():
+            self._save_under_flock()
 
     def _legacy(self, algorithm: str) -> dict[str, str]:
         folder = (self.root / "models").resolve()
@@ -381,12 +501,7 @@ class AgentDesk:
         champion = self.state.shadow.get(algorithm)
         if challenger is None or champion is None:
             return None
-        if self.registry is not None:
-            from app.features.systematic.model_registry import forward_comparison
-
-            mine, theirs, days = forward_comparison(challenger.model, challenger.shadow, champion)
-        else:
-            mine, theirs, days = head_to_head(challenger.shadow, champion)
+        mine, theirs, days = head_to_head(challenger, champion)
         if days < CHALLENGE_DAYS:
             return None
         verdict = f"Sharpe {mine:.2f} against the champion's {theirs:.2f} over {days} sessions"
@@ -447,13 +562,59 @@ class AgentDesk:
         never while a challenger it trained is still being judged."""
         if algorithm in self.state.challengers:
             return False
-        model = self.state.models.get(algorithm)
-        if model is None or algorithm in self.state.retrain:
+        if algorithm in self.state.retrain:
             return True
+        model = self.state.models.get(algorithm)
+        today = self.today()
+        attempted = self.state.attempted.get(algorithm)
+        attempted_this_month = attempted is not None and (attempted.year, attempted.month) >= (
+            today.year,
+            today.month,
+        )
+        if model is None:
+            return not attempted_this_month
         if not all(Path(kept).exists() for kept in self._paths(algorithm).values()):
             return True
-        today = self.today()
+        if attempted_this_month:
+            return False
         return (model.trained.year, model.trained.month) < (today.year, today.month)
+
+    def _baseline_sharpe(self, data: pd.DataFrame, oos_first: str, oos_last: str) -> float | None:
+        spec = STRATEGIES["halal-etf-trend"]
+        required = list(spec.universe)
+        first_ts, last_ts = pd.Timestamp(oos_first), pd.Timestamp(oos_last)
+        closes: pd.DataFrame | None = None
+        if {"date", "tic", "close"}.issubset(data.columns) and not data.empty:
+            subset = data[data["tic"].isin(required)]
+            if not subset.empty:
+                pivoted = subset.pivot(index="date", columns="tic", values="close")
+                pivoted.index = pd.to_datetime(pivoted.index)
+                pivoted = pivoted.sort_index()
+                if set(required).issubset(pivoted.columns):
+                    selected = pivoted[required].dropna()
+                    if (
+                        not selected.empty
+                        and selected.index.min() <= first_ts
+                        and selected.index.max() >= last_ts
+                        and len(selected.loc[:first_ts]) > signals.warmup_days(spec)
+                    ):
+                        closes = selected
+        if closes is None:
+            try:
+                cached = history.cached_closes(self.stocks, self.crypto, required)
+                idx = pd.to_datetime(cached.index)
+                cached.index = idx.tz_localize(None) if idx.tz is not None else idx
+                closes = cached[required].sort_index().dropna()
+            except Exception:
+                logger.warning("Could not load baseline closes for OOS admission", exc_info=True)
+                return None
+        if closes.empty or len(closes) <= signals.warmup_days(spec):
+            return None
+        returns = backtest.daily_returns(closes.loc[:last_ts], spec)
+        window = returns.loc[first_ts:last_ts].dropna()
+        if window.empty:
+            return None
+        return judging.sharpe(window)
 
     def train(self, algorithm: str, data: pd.DataFrame) -> Model:
         """Train one agent on the last three years. The first version is the champion at once;
@@ -473,9 +634,12 @@ class AgentDesk:
             "timesteps": TIMESTEPS,
             "train_freq": SAC_TRAIN_FREQ,
             "lookback": LOOKBACK,
+            "purge": PURGE_DAYS,
+            "embargo": EMBARGO_DAYS,
             **paths,
         }
         found = self._ask("ai_train", params, data)
+        self.state.attempted[algorithm] = self.today()
         model = Model(
             algorithm=algorithm,
             version=version,
@@ -488,9 +652,23 @@ class AgentDesk:
             in_sample_sharpe=found["in_sample_sharpe"],
         )
         artifact = paths["model_path"]
-        gates = admission(model, artifact)
+        oos_sharpe = found.get("oos_sharpe")
+        oos_first = found.get("oos_first")
+        oos_last = found.get("oos_last")
+        baseline_sharpe = (
+            self._baseline_sharpe(data, str(oos_first), str(oos_last))
+            if oos_sharpe is not None and oos_first and oos_last
+            else None
+        )
+        gates = admission(
+            model,
+            artifact,
+            oos_sharpe=float(oos_sharpe) if oos_sharpe is not None else None,
+            baseline_sharpe=baseline_sharpe,
+        )
         self._register(model, artifact, gates)
         self.state.retrain = [name for name in self.state.retrain if name != algorithm]
+        self._cleared_retrain.add(algorithm)
         champion = self.state.shadow.get(algorithm)
         if not all(gate["passed"] for gate in gates):
             failed = ", ".join(gate["name"] for gate in gates if not gate["passed"])
@@ -509,7 +687,7 @@ class AgentDesk:
             self.state.challengers[algorithm] = Challenger(
                 model=model,
                 artifact=artifact,
-                shadow=Shadow(assets=found["assets"], since=champion.since, backfilled=True),
+                shadow=Shadow(assets=found["assets"], since=model.last, backfilled=True),
             )
         self._save()
         if self.log is not None:
@@ -573,15 +751,24 @@ class AgentDesk:
 
     def owes(self, algorithm: str) -> bool:
         """Whether an agent still owes an explanation: of a decision, or of its model."""
-        if self.log is None:
+        if (
+            self.log is None
+            or algorithm not in self.state.models
+            or algorithm not in self.state.shadow
+        ):
             return False
         model, shadow = self.state.models[algorithm], self.state.shadow[algorithm]
         return bool(shadow.pending) or not model.explained or shadow.explained != shadow.since
 
     def unqueued(self, algorithm: str) -> bool:
         """Whether an agent's latest decision is neither explained nor waiting to be."""
-        shadow = self.state.shadow[algorithm]
-        return self.log is not None and not shadow.pending and shadow.explained != shadow.since
+        shadow = self.state.shadow.get(algorithm)
+        return (
+            self.log is not None
+            and shadow is not None
+            and not shadow.pending
+            and shadow.explained != shadow.since
+        )
 
     def current(self, algorithm: str, latest: date) -> bool:
         """Whether an agent has its record, is trained, has followed `latest` and is explained."""
@@ -595,11 +782,12 @@ class AgentDesk:
                 challenger is None
                 or (
                     challenger.shadow.since == latest
-                    and head_to_head(challenger.shadow, shadow)[2] < CHALLENGE_DAYS
+                    and head_to_head(challenger, shadow)[2] < CHALLENGE_DAYS
                 )
             )
             and not self.due(algorithm)
             and not self.owes(algorithm)
+            and not (algorithm not in self.state.models and shadow.pending)
         )
 
     def explain(self, algorithm: str, data: pd.DataFrame) -> Explained | None:
@@ -668,42 +856,137 @@ class AgentDesk:
         """Bring every agent up to date; the first run also gives each its record."""
         if not self.enabled or not self.lock.acquire(blocking=False):
             return
-        results: dict[str, Explained] = {}
+        data: pd.DataFrame | None = None
+        failed_this_run: set[str] = set()
         try:
+            self._reload_locked()
             closes = history.cached_closes(self.stocks, self.crypto, UNIVERSE)
             latest = closes.index[-1].date()
-            pending = [name for name in ALGORITHMS if not self.current(name, latest)]
-            if not pending:
-                return
-            data = with_mood(history.ohlcv(self.stocks, self.crypto, UNIVERSE), self.mood)
-            for algorithm in pending:
-                self.busy = algorithm
-                try:
-                    shadow = self.state.shadow.get(algorithm)
-                    if shadow is None or not shadow.backfilled:
-                        self.backfill(algorithm, data)
-                    retrained = self.due(algorithm)
-                    if retrained:
-                        self.train(algorithm, data)
-                    if algorithm not in self.state.models:
-                        continue
-                    behind = self.state.shadow[algorithm].since != latest
-                    if retrained or behind or self.unqueued(algorithm):
-                        self.advance(algorithm, data)
-                    challenger = self.state.challengers.get(algorithm)
-                    if challenger is not None and challenger.shadow.since != latest:
-                        self.advance_challenger(algorithm, data)
-                    self.judge(algorithm)
-                    explained = self.explain(algorithm, data)
-                    if explained is not None:
-                        results[algorithm] = explained
-                except AgentError as exc:
-                    logger.warning("Agent %s could not be brought up to date: %s", algorithm, exc)
-            self.busy = None
-            self.record_explanations(results, data)
+            while True:
+                pending = [
+                    name
+                    for name in ALGORITHMS
+                    if name not in failed_this_run and not self.current(name, latest)
+                ]
+                if not pending:
+                    self._reload_locked()
+                    pending = [
+                        name
+                        for name in ALGORITHMS
+                        if name not in failed_this_run
+                        and name in self.state.retrain
+                        and self.due(name)
+                    ]
+                    if not pending:
+                        break
+                if data is None:
+                    data = with_mood(history.ohlcv(self.stocks, self.crypto, UNIVERSE), self.mood)
+                results: dict[str, Explained] = {}
+                orphaned: list[tuple[str, Queued]] = []
+                orphaned_algos: set[str] = set()
+                for algorithm in pending:
+                    self.busy = algorithm
+                    self._write_busy(algorithm)
+                    try:
+                        shadow = self.state.shadow.get(algorithm)
+                        if shadow is None or not shadow.backfilled:
+                            self.backfill(algorithm, data)
+                        retrained = self.due(algorithm)
+                        if retrained:
+                            self.train(algorithm, data)
+                        if algorithm not in self.state.models:
+                            current_shadow = self.state.shadow.get(algorithm)
+                            if current_shadow is not None and current_shadow.pending:
+                                orphaned.extend(
+                                    (algorithm, item) for item in current_shadow.pending
+                                )
+                                orphaned_algos.add(algorithm)
+                            continue
+                        behind = self.state.shadow[algorithm].since != latest
+                        if retrained or behind or self.unqueued(algorithm):
+                            self.advance(algorithm, data)
+                        challenger = self.state.challengers.get(algorithm)
+                        if challenger is not None and challenger.shadow.since != latest:
+                            self.advance_challenger(algorithm, data)
+                        self.judge(algorithm)
+                        explained = self.explain(algorithm, data)
+                        if explained is not None:
+                            results[algorithm] = explained
+                    except AgentError as exc:
+                        failed_this_run.add(algorithm)
+                        logger.warning(
+                            "Agent %s could not be brought up to date: %s", algorithm, exc
+                        )
+                self.busy = None
+                self.record_explanations(results, data)
+                if orphaned_algos:
+                    if orphaned and self.log is not None:
+                        manifest = (
+                            audit.manifest(
+                                {"explainer": EXPLAINER, "sample": OVERALL_SAMPLE}, {"data": data}
+                            )
+                            if data is not None
+                            else {}
+                        )
+                        self.log.record(
+                            explanations.KIND,
+                            {
+                                "agents": {},
+                                "unexplained": [
+                                    {
+                                        "agent": name,
+                                        "decided": lost.date.isoformat(),
+                                        "reason": (
+                                            "the model that made it is no longer active "
+                                            "before it was explained"
+                                        ),
+                                    }
+                                    for name, lost in orphaned
+                                ],
+                                "manifest": manifest,
+                            },
+                        )
+                    for name in orphaned_algos:
+                        current_shadow = self.state.shadow.get(name)
+                        if current_shadow is not None:
+                            current_shadow.pending = []
+                    self._save()
+                self._reload_locked()
+                if not any(
+                    name not in failed_this_run and name in self.state.retrain and self.due(name)
+                    for name in ALGORITHMS
+                ):
+                    break
         finally:
             self.busy = None
+            self._clear_busy()
             self.lock.release()
+
+    def _enqueue_retrain_under_flock(self, wanted: list[str]) -> tuple[str, bool]:
+        added = [algorithm for algorithm in wanted if algorithm not in self.state.retrain]
+        self.state.retrain = sorted({*self.state.retrain, *wanted})
+        self._save_under_flock()
+        should_dispatch = (
+            self.enabled
+            and self.dispatch is not None
+            and any(algorithm not in self.state.challengers for algorithm in added)
+        )
+        if not self.enabled:
+            return "queued: AI agents are disabled", should_dispatch
+        if any(algorithm in self.state.challengers for algorithm in wanted):
+            return "queued: waiting for the current challenger's shadow evaluation", should_dispatch
+        return "scheduled for the next available agent check", should_dispatch
+
+    def _enqueue_retrain(self, wanted: list[str]) -> str:
+        with self.lock, self._file_lock():
+            self._reload_under_flock()
+            message, should_dispatch = self._enqueue_retrain_under_flock(wanted)
+        if should_dispatch and self.dispatch is not None:
+            try:
+                self.dispatch()
+            except Exception:
+                logger.exception("Could not dispatch AI agent retrain")
+        return message
 
     def request_retrain(self, stream: str) -> str:
         """Ask for an agent (every agent, for the ensemble) to be retrained at the next check."""
@@ -712,9 +995,39 @@ class AgentDesk:
         wanted = [algorithm for algorithm in wanted if algorithm in ALGORITHMS]
         if not wanted:
             return "not applicable: not an agent"
-        self.state.retrain = sorted({*self.state.retrain, *wanted})
-        self._save()
-        return f"scheduled for the next check, within {int(EVERY.total_seconds() // 60)} minutes"
+        return self._enqueue_retrain(wanted)
+
+    def request_drift_retrain(self, stream: str, *, observed_on: date | None = None) -> str:
+        """Ask for drift-triggered retrain unless already attempted since the drift."""
+        name = stream.removeprefix(PREFIX)
+        wanted = list(ALGORITHMS) if name == "ensemble" else [name]
+        wanted = [algorithm for algorithm in wanted if algorithm in ALGORITHMS]
+        if not wanted:
+            return "not applicable: not an agent"
+        with self.lock, self._file_lock():
+            self._reload_under_flock()
+            today = self.today()
+            eligible: list[str] = []
+            for algorithm in wanted:
+                attempted = self.state.attempted.get(algorithm)
+                if attempted is not None:
+                    if observed_on is not None and attempted >= observed_on:
+                        continue
+                    if algorithm not in self.state.models and (
+                        attempted.year,
+                        attempted.month,
+                    ) >= (today.year, today.month):
+                        continue
+                eligible.append(algorithm)
+            if not eligible:
+                return "skipped: already attempted since drift"
+            message, should_dispatch = self._enqueue_retrain_under_flock(eligible)
+        if should_dispatch and self.dispatch is not None:
+            try:
+                self.dispatch()
+            except Exception:
+                logger.exception("Could not dispatch AI agent drift retrain")
+        return message
 
     def _blend(self) -> ensemble.Replay | None:
         """The regime-aware ensemble of the agents, once all of them have a record; worked out
@@ -742,6 +1055,7 @@ class AgentDesk:
         """Whether the latest AI evaluation found the UCB1 ensemble passing every gate."""
         from app.features.systematic import agent_lab
 
+        self._reload_if_changed()
         found = None if self.log is None else agent_lab.latest(self.log)
         if found is None:
             return False
@@ -764,6 +1078,7 @@ class AgentDesk:
         """Each agent's target for tomorrow, mixed by the ensemble's weights; cash is the rest."""
         # A previously admitted ensemble may be inside the strategy exit hysteresis window.
         # Missing or invalid model evidence must take effect immediately, not after that window.
+        self._reload_if_changed()
         if self.registry is not None and (not self.enabled or not self.ensemble_eligible()):
             return None
         blend = self._blend()
@@ -779,10 +1094,12 @@ class AgentDesk:
         return mixed
 
     def ensemble_returns(self) -> pd.Series | None:
+        self._reload_if_changed()
         blend = self._blend()
         return None if blend is None else blend.returns
 
     def streams(self) -> list[ReturnStream]:
+        self._reload_if_changed()
         found = {name: series_of(item) for name, item in self.state.shadow.items() if item.dates}
         streams = [
             ReturnStream(f"{PREFIX}{name}", "agent", series) for name, series in found.items()
@@ -793,6 +1110,7 @@ class AgentDesk:
         return streams
 
     def status(self) -> AgentsStatus:
+        self._reload_if_changed()
         agents = []
         for algorithm in ALGORITHMS:
             shadow = self.state.shadow.get(algorithm)
@@ -811,12 +1129,13 @@ class AgentDesk:
                     else {},
                     unexplained=len(shadow.pending) if shadow else 0,
                     challenger=self.challenger_status(algorithm),
+                    retrain_pending=algorithm in self.state.retrain,
                 )
             )
         blend = self._blend()
         return AgentsStatus(
             enabled=self.enabled,
-            busy=self.busy,
+            busy=self.busy or self._busy_marker(),
             agents=agents,
             ensemble={} if blend is None else blend.latest,
             ensemble_sharpe=None if blend is None else judging.sharpe(blend.returns),
@@ -827,14 +1146,14 @@ class AgentDesk:
         champion = self.state.shadow.get(algorithm)
         if challenger is None or champion is None:
             return None
-        days = len(challenger.shadow.returns)
-        mine, theirs, _ = head_to_head(challenger.shadow, champion) if days else (None, None, 0)
+        mine, theirs, days = head_to_head(challenger, champion)
         return ChallengerStatus(
             version=challenger.model.version,
+            trained=challenger.model.trained,
             days=days,
             needed=CHALLENGE_DAYS,
-            sharpe=mine,
-            champion_sharpe=theirs,
+            sharpe=mine if days else None,
+            champion_sharpe=theirs if days else None,
         )
 
     def register_current(self) -> None:
@@ -845,7 +1164,10 @@ class AgentDesk:
                 self._register(model, artifact, admission(model, artifact))
 
     async def _tick(self) -> None:
-        await asyncio.to_thread(self.run)
+        if not self.enabled:
+            return
+        target = self.dispatch if self.dispatch is not None else self.run
+        await asyncio.to_thread(target)
 
     def start(self) -> None:
         self.register_current()

@@ -12,6 +12,9 @@ POOL_SIZE = 10
 MAX_OVERFLOW = 20
 POOL_RECYCLE_SECONDS = 1800
 STATEMENT_TIMEOUT_MS = 30_000
+# A client that opens a transaction and then stalls (a dead socket after the machine slept, a hung
+# network call) would otherwise keep its locks for good and block every later writer.
+IDLE_IN_TRANSACTION_TIMEOUT_MS = 600_000
 
 
 @lru_cache
@@ -25,7 +28,12 @@ def engine() -> Engine:
             pool_recycle=POOL_RECYCLE_SECONDS,
         )
     if url.startswith("postgresql"):
-        kwargs["connect_args"] = {"options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}"}
+        kwargs["connect_args"] = {
+            "options": (
+                f"-c statement_timeout={STATEMENT_TIMEOUT_MS} "
+                f"-c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_TIMEOUT_MS}"
+            )
+        }
     return sa.create_engine(url, **kwargs)
 
 

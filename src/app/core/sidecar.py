@@ -66,11 +66,12 @@ def run_job(
         limit = max(int(timeout) - LIMIT_MARGIN, MIN_LIMIT)
         job.write_text(json.dumps({"task": task, "files": files, "params": params, "limit": limit}))
         try:
-            subprocess.run(  # noqa: S603
+            proc = subprocess.run(  # noqa: S603
                 [str(sidecar_python()), str(RUNNER), str(job), str(result)],
                 env=sealed_environment(root),
                 cwd=root,
                 capture_output=True,
+                text=True,
                 timeout=timeout,
                 check=False,
             )
@@ -82,11 +83,30 @@ def run_job(
                 error=f"Did not finish in {timeout:.0f}s",
             )
         if not result.exists():
+            raw_stderr = getattr(proc, "stderr", None)
+            raw_stdout = getattr(proc, "stdout", None)
+            stderr = (
+                raw_stderr.decode(errors="replace")
+                if isinstance(raw_stderr, bytes)
+                else (raw_stderr or "")
+            ).strip()
+            stdout = (
+                raw_stdout.decode(errors="replace")
+                if isinstance(raw_stdout, bytes)
+                else (raw_stdout or "")
+            ).strip()
+            detail = (stderr or stdout)[-1500:]
+            returncode = getattr(proc, "returncode", "unknown")
+            error = (
+                f"The FinRL process ended without a result (exit {returncode}): {detail}"
+                if detail
+                else f"The FinRL process ended without a result (exit {returncode})"
+            )
             return JobResult(
                 task=task,
                 status="error",
                 seconds=round(time.monotonic() - started, 2),
-                error="The FinRL process ended without a result",
+                error=error,
             )
         outcome = json.loads(result.read_text())
     return JobResult(

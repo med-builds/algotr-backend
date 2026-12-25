@@ -217,7 +217,8 @@ def store_bars(
         statement = insert(daily_bars).values(symbol=symbol, session=day.date(), **values)
         connection.execute(
             statement.on_conflict_do_update(
-                index_elements=[daily_bars.c.symbol, daily_bars.c.session], set_=values
+                index_elements=[daily_bars.c.symbol, daily_bars.c.session],
+                set_={**values, "updated": sa.func.now()},
             )
         )
 

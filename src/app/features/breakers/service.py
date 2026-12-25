@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -152,7 +153,7 @@ class BreakerMonitor:
         holdings: Callable[[], pd.DataFrame],
         alert: Callable[[str, str], None] | None = None,
         drift_scores: Callable[[], dict[str, float]] | None = None,
-        retrain: Callable[[str], object] | None = None,
+        retrain: Callable[..., object] | None = None,
     ) -> None:
         self.limits = limits
         self.connection_problems = connection_problems
@@ -167,6 +168,7 @@ class BreakerMonitor:
         self.since: datetime | None = None
         self.checked: datetime | None = None
         self.slow_at: datetime | None = None
+        self._retrained_at: dict[str, datetime] = {}
         self.scheduler = AsyncIOScheduler(timezone=UTC)
 
     def system_problems(self, connection: Connection, now: datetime) -> list[str]:
@@ -248,10 +250,21 @@ class BreakerMonitor:
         """High statistical drift of a model asks for it to be retrained."""
         if self.retrain is None:
             return []
-        found = drift.latest(connection, now - timedelta(days=1))
-        asked = [name for name, (severity, _) in found.items() if severity == "high"]
-        for name in asked:
-            self.retrain(name)
+        found = drift.latest_with_times(connection, now - timedelta(days=1))
+        accepts_observed = _accepts_observed_on(self.retrain)
+        asked: list[str] = []
+        for name, (severity, _, finding_time) in found.items():
+            if severity != "high":
+                continue
+            last_asked = self._retrained_at.get(name)
+            if last_asked is not None and last_asked >= finding_time:
+                continue
+            if accepts_observed:
+                self.retrain(name, observed_on=finding_time.date())
+            else:
+                self.retrain(name)
+            self._retrained_at[name] = finding_time
+            asked.append(name)
         return asked
 
     def notify(self, title: str, detail: str) -> None:
@@ -321,6 +334,19 @@ class BreakerMonitor:
     def stop(self) -> None:
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)
+
+
+def _accepts_observed_on(retrain: Callable[..., object]) -> bool:
+    try:
+        signature = inspect.signature(retrain)
+    except (TypeError, ValueError):
+        return False
+    if "observed_on" in signature.parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
 
 
 def stale_quotes(freshness: Any) -> list[str]:

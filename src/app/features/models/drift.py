@@ -303,6 +303,29 @@ def latest(connection: Connection, since: datetime) -> dict[str, tuple[Severity,
     return found
 
 
+def latest_with_times(
+    connection: Connection, since: datetime
+) -> dict[str, tuple[Severity, str, datetime]]:
+    """Each subject's worst drift since `since`, with the reason and finding timestamp."""
+    rows = connection.execute(
+        sa.select(
+            model_drift.c.subject,
+            model_drift.c.drift_severity,
+            model_drift.c.detail,
+            model_drift.c.time,
+        ).where(model_drift.c.time >= since)
+    )
+    found: dict[str, tuple[Severity, str, datetime]] = {}
+    for row in rows:
+        current = found.get(row.subject)
+        if current is None or (RANK[row.drift_severity], row.time) > (
+            RANK[current[0]],
+            current[2],
+        ):
+            found[row.subject] = (row.drift_severity, row.detail, row.time)
+    return found
+
+
 def blocked(connection: Connection, now: datetime) -> dict[str, str]:
     """Subjects with high drift in the last two days: their orders are blocked."""
     return {

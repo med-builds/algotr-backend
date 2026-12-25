@@ -127,6 +127,8 @@ def venue_node(settings: Settings, instrument_ids: Sequence[InstrumentId]) -> Li
     key, secret, paper = settings.alpaca_api_key, settings.alpaca_api_secret, settings.alpaca_paper
     return (
         LiveNode.builder(f"ALGOTR-{settings.alpaca_trading_mode.upper()}", TRADER, Environment.LIVE)
+        .with_delay_post_stop_secs(2)
+        .with_timeout_disconnection_secs(5)
         .with_exec_engine_config(exec_engine_config())
         .add_data_client(
             ALPACA,

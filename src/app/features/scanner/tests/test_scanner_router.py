@@ -219,3 +219,19 @@ def test_the_veto_study_runs_on_the_stored_panel_and_is_kept_in_the_audit_log(
     assert posted["horizons"] is not None and posted["notes"]
     assert read == posted
     assert [e.kind for e in built.audit.entries()].count("veto-study") == 1
+
+
+def test_the_status_reports_commercial_sentiment_model_when_configured(
+    client: TestClient, scanner: Scanner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.settings import get_settings
+
+    commercial_repo = "mrm8488/distilroberta-finetuned-financial-news-sentiment-analysis"
+    monkeypatch.setenv("SENTIMENT_MODEL_REPO", commercial_repo)
+    get_settings.cache_clear()
+    try:
+        body = client.get("/scanner/status").json()
+        assert body["news"]["sentiment"]["model"] == f"{commercial_repo}@ae0eab9"
+    finally:
+        monkeypatch.delenv("SENTIMENT_MODEL_REPO", raising=False)
+        get_settings.cache_clear()
