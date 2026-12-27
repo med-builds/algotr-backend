@@ -22,8 +22,11 @@ def collect_node_cycles() -> Iterator[None]:
 
 def test_a_node_is_built_from_the_settings_for_the_given_instruments() -> None:
     node = session.build_node(SETTINGS, [BTC])
-    assert not node.is_running
-    assert str(node.trader_id) == "ALGOTR-001"
+    try:
+        assert not node.is_running
+        assert str(node.trader_id) == "ALGOTR-001"
+    finally:
+        node.dispose()
 
 
 @pytest.mark.parametrize("feed", [DataFeed.IEX, DataFeed.SIP])
@@ -38,5 +41,8 @@ def test_the_data_client_reads_the_chosen_feed(
 
     monkeypatch.setattr(session, "AlpacaDataClientConfig", spy)
     settings = Settings(alpaca_api_key="key", alpaca_api_secret="secret", data_feed=feed)
-    session.build_node(settings, [BTC])
-    assert [config.feed for config in made] == [feed.value]
+    node = session.build_node(settings, [BTC])
+    try:
+        assert [config.feed for config in made] == [feed.value]
+    finally:
+        node.dispose()

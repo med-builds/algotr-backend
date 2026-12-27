@@ -1,7 +1,7 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Self
 from unittest.mock import create_autospec
 
 import pytest
@@ -9,6 +9,21 @@ from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
 
 from app.quant import history
+
+# Thursday before the NYSE close. Calendar-dependent expectations must not
+# change depending on a weekend, holiday or the CI runner's wall clock.
+NOW = datetime(2026, 12, 17, 15, tzinfo=UTC)
+
+
+class FrozenDateTime(datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> Self:
+        return cls.fromtimestamp(NOW.timestamp(), tz=tz or UTC).replace(tzinfo=tz)
+
+
+@pytest.fixture(autouse=True)
+def freeze_history_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(history, "datetime", FrozenDateTime)
 
 
 def bar(day: datetime, close: float, hour: int = 0, open_: float | None = None) -> dict[str, Any]:
@@ -26,7 +41,7 @@ def clients() -> tuple[Any, Any]:
 
 def test_completed_days_only_with_stock_bars_dated_by_their_session(clients: Any) -> None:
     stocks, crypto = clients
-    today = datetime.now(UTC)
+    today = NOW
     days = [today - timedelta(days=offset) for offset in (3, 2, 1, 0)]
     stocks.get_stock_bars.return_value = {
         "SPUS": [bar(d, 100 + i, hour=4) for i, d in enumerate(days)]
@@ -40,20 +55,18 @@ def test_completed_days_only_with_stock_bars_dated_by_their_session(clients: Any
 
 def test_stock_requests_are_adjusted_sip_and_end_before_the_free_plan_delay(clients: Any) -> None:
     stocks, crypto = clients
-    stocks.get_stock_bars.return_value = {"SPUS": [bar(datetime.now(UTC) - timedelta(days=2), 1)]}
+    stocks.get_stock_bars.return_value = {"SPUS": [bar(NOW - timedelta(days=2), 1)]}
     history.daily_closes(stocks, crypto, ["SPUS"], 2)
     request = stocks.get_stock_bars.call_args.args[0]
     assert request.feed == DataFeed.SIP
     assert request.adjustment == Adjustment.ALL
-    assert datetime.now(UTC).replace(tzinfo=None) - request.end >= history.SIP_DELAY - timedelta(
-        seconds=5
-    )
+    assert NOW.replace(tzinfo=None) - request.end >= history.SIP_DELAY - timedelta(seconds=5)
     assert 700 < (request.end - request.start).days < 735
 
 
 def test_opens_come_with_the_closes_on_the_same_days(clients: Any) -> None:
     stocks, crypto = clients
-    today = datetime.now(UTC)
+    today = NOW
     days = [today - timedelta(days=offset) for offset in (3, 2, 1, 0)]
     stocks.get_stock_bars.return_value = {
         "SPUS": [bar(d, 100 + i, hour=4, open_=99 + i) for i, d in enumerate(days)]
@@ -65,9 +78,7 @@ def test_opens_come_with_the_closes_on_the_same_days(clients: Any) -> None:
 
 def test_crypto_symbols_use_the_crypto_client(clients: Any) -> None:
     stocks, crypto = clients
-    crypto.get_crypto_bars.return_value = {
-        "BTC/USD": [bar(datetime.now(UTC) - timedelta(days=2), 50_000)]
-    }
+    crypto.get_crypto_bars.return_value = {"BTC/USD": [bar(NOW - timedelta(days=2), 50_000)]}
     closes = history.daily_closes(stocks, crypto, ["BTC/USD"], 1)
     assert list(closes["BTC/USD"]) == [50_000]
     stocks.get_stock_bars.assert_not_called()
@@ -75,7 +86,7 @@ def test_crypto_symbols_use_the_crypto_client(clients: Any) -> None:
 
 def test_symbols_are_aligned_on_their_shared_days(clients: Any) -> None:
     stocks, crypto = clients
-    start = datetime.now(UTC) - timedelta(days=5)
+    start = NOW - timedelta(days=10)
     stocks.get_stock_bars.side_effect = [
         {"A": [bar(start + timedelta(days=i), 10 + i, hour=4) for i in range(4)]},
         {"B": [bar(start + timedelta(days=i), 20 + i, hour=4) for i in range(1, 4)]},
@@ -87,7 +98,7 @@ def test_symbols_are_aligned_on_their_shared_days(clients: Any) -> None:
 
 def test_allow_ragged_preserves_older_history_for_established_symbols(clients: Any) -> None:
     stocks, crypto = clients
-    start = datetime.now(UTC) - timedelta(days=5)
+    start = NOW - timedelta(days=10)
     stocks.get_stock_bars.side_effect = [
         {"SPUS": [bar(start + timedelta(days=i), 10 + i, hour=4) for i in range(4)]},
         {"UMMA": [bar(start + timedelta(days=i), 20 + i, hour=4) for i in range(2, 4)]},
@@ -107,7 +118,7 @@ def test_a_symbol_without_bars_is_explained(clients: Any) -> None:
 
 def test_cached_closes_fetch_once_per_universe_and_serve_nine_years(clients: Any) -> None:
     stocks, crypto = clients
-    stocks.get_stock_bars.return_value = {"SPUS": [bar(datetime.now(UTC) - timedelta(days=2), 1)]}
+    stocks.get_stock_bars.return_value = {"SPUS": [bar(NOW - timedelta(days=2), 1)]}
     first = history.cached_closes(stocks, crypto, ["SPUS"])
     again = history.cached_closes(stocks, crypto, ["SPUS"])
     assert first is again
@@ -121,7 +132,7 @@ def test_requests_arriving_together_for_one_universe_share_a_single_download(cli
 
     def slow(_request: Any) -> dict[str, list[dict[str, Any]]]:
         time.sleep(0.2)
-        return {"SPUS": [bar(datetime.now(UTC) - timedelta(days=2), 1)]}
+        return {"SPUS": [bar(NOW - timedelta(days=2), 1)]}
 
     stocks.get_stock_bars.side_effect = slow
     with ThreadPoolExecutor(5) as pool:

@@ -43,6 +43,7 @@ from trading_node.state_writer import StateWriter
 BTC = InstrumentId.from_str("BTC/USD.ALPACA")
 NODE_TIMEOUT_SECONDS = 15
 PAPER_ACCOUNT = AccountId("ALPACA-PAPER-001")
+_TEST_NODES: list[LiveNode] = []
 
 
 @dataclass
@@ -57,12 +58,16 @@ class Rig:
 
 @pytest.fixture(autouse=True)
 def collect_node_cycles() -> Iterator[None]:
+    # Explicitly dispose the native kernel after assertions, including failed assertions.
+    # Rust's per-thread LiveNode guard cannot rely on Python's cyclic collector.
     yield
+    while _TEST_NODES:
+        _TEST_NODES.pop().dispose()
     gc.collect()
 
 
 @pytest.fixture
-def rig(monkeypatch: pytest.MonkeyPatch) -> Rig:
+def rig(monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
     trading = fakes.fake_trading()
     trading_stream, stock_stream, crypto_stream = (fakes.FakeStream() for _ in range(3))
     stock_history, crypto_history = fakes.fake_history()
@@ -72,7 +77,14 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> Rig:
     monkeypatch.setattr(data_client, "CryptoDataStream", lambda *args, **kwargs: crypto_stream)
     monkeypatch.setattr(data_client, "StockHistoricalDataClient", lambda *args: stock_history)
     monkeypatch.setattr(data_client, "CryptoHistoricalDataClient", lambda *args: crypto_history)
-    return Rig(trading, trading_stream, stock_stream, crypto_stream, stock_history, crypto_history)
+    yield Rig(trading, trading_stream, stock_stream, crypto_stream, stock_history, crypto_history)
+    # A reusable mock exception keeps the worker's traceback alive, retaining
+    # the native node even after its test ended. Break those references.
+    for operation in (trading.submit_order, trading.cancel_order_by_id):
+        failure = operation.side_effect
+        if isinstance(failure, BaseException):
+            failure.__traceback__ = None
+            operation.side_effect = None
 
 
 class Recorder(Strategy):
@@ -154,6 +166,7 @@ def build_node(strategy: Strategy, *, load: str = str(BTC)) -> LiveNode:
         )
         .build()
     )
+    _TEST_NODES.append(node)
     node.add_strategy(strategy)
     return node
 
