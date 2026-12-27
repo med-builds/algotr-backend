@@ -1,15 +1,19 @@
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 
-from app.core import audit
-from app.core.broker import get_crypto_data_client, get_stock_data_client
+from app.core import audit, auth
+from app.core.broker import get_crypto_data_client, get_stock_data_client, get_trading_client
+from app.core.limits import LimitStore
+from app.features.risk.sectors import SectorMap
 from app.features.systematic.automation import Automation
 from app.features.systematic.router import get_automation
+from app.features.systematic.runs import BacktestDesk
 from app.features.systematic.schemas import AutomationConfig
 from app.features.systematic.tests.support import (
     LIVE_SETTINGS,
@@ -381,3 +385,63 @@ def test_a_name_no_strategy_has_is_refused_everywhere_it_can_be_given(
 
     with pytest.raises(ValidationError, match="No strategy named martingale"):
         runs.BacktestRequest(family="martingale")
+
+
+def test_authenticated_paper_read_only_contracts(
+    client: TestClient,
+    database: Engine,
+    automation: Automation,
+    market: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Real FastAPI routes and auth against isolated DB, with an explicitly fake broker."""
+    token = uuid4().hex
+    monkeypatch.setattr(
+        auth, "get_settings", lambda: SETTINGS.model_copy(update={"api_auth_token": token})
+    )
+    app.dependency_overrides[get_trading_client] = lambda: automation.trading
+    monkeypatch.setattr(app.state, "automation", automation, raising=False)
+    monkeypatch.setattr(app.state, "audit", automation.audit, raising=False)
+    monkeypatch.setattr(
+        app.state, "limits", LimitStore(SETTINGS, tmp_path / "limits.json"), raising=False
+    )
+    monkeypatch.setattr(app.state, "sectors", SectorMap(tmp_path / "sectors.csv"), raising=False)
+    desk = BacktestDesk(
+        automation.stocks, automation.crypto, automation.audit, tmp_path / "backtests.json"
+    )
+    monkeypatch.setattr(app.state, "backtests", desk, raising=False)
+    try:
+        assert client.get("/account").status_code == 401
+        assert (
+            client.get("/account", headers={"Authorization": "Bearer incorrect"}).status_code == 401
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        account = client.get("/account", headers=headers)
+        assert account.status_code == 200 and account.json()["paper"] is True
+        paths = {
+            "/positions": None,
+            "/systematic/overview": "strategies",
+            "/systematic/automation": "config",
+            "/risk/summary": "limits",
+            "/systematic/backtests": None,
+            "/systematic/ai-benchmarks": None,
+            "/systematic/execution-trace?limit=1": None,
+            "/intelligence/decisions?limit=1": None,
+            "/systematic/readiness": "checks",
+        }
+        for path, field in paths.items():
+            response = client.get(path, headers=headers)
+            assert response.status_code == 200, path
+            body = response.json()
+            if field is None:
+                assert isinstance(body, list), path
+            else:
+                assert field in body, path
+            if path == "/systematic/readiness":
+                assert body["authorization_verified"] is False
+            if path == "/systematic/automation":
+                assert body["config"]["mode"] == "off"
+        automation.trading.submit_order.assert_not_called()  # type: ignore[attr-defined]
+    finally:
+        desk.stop()
