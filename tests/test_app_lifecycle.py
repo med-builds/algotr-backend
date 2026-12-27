@@ -2,8 +2,12 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
+import httpx
 import pytest
+from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDataClient
+from alpaca.data.historical.news import NewsClient
 from fastapi.testclient import TestClient
 
 from app import main
@@ -16,11 +20,14 @@ from app.features.market.schemas import OrderUpdate
 from app.features.orders.algo import AlgoDesk
 from app.features.orders.iceberg import IcebergDesk
 from app.features.risk.history import RiskRecorder
+from app.features.risk.sectors import SectorMap
 from app.features.scanner.service import Scanner
 from app.features.systematic import explanations
 from app.features.systematic.agents import AgentDesk
 from app.features.systematic.automation import Automation
 from app.features.systematic.navlog import NavLog
+from app.features.systematic.tests.support import trading_with
+from app.quant import proxy
 
 fetched: list[list[str]] = []
 
@@ -57,6 +64,22 @@ class FakeStreams:
 @pytest.fixture
 def lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeStreams]:
     FakeStreams.instances = []
+    # Lifecycle wiring is not a broker connectivity test. Prevent startup jobs
+    # from making real requests or waiting through SDK retries on dummy keys.
+    trading = trading_with()
+    trading.get.return_value = []
+    stocks = create_autospec(StockHistoricalDataClient, instance=True)
+    stocks.get_stock_bars.return_value = {}
+    crypto = create_autospec(CryptoHistoricalDataClient, instance=True)
+    crypto.get_crypto_bars.return_value = {}
+    news = create_autospec(NewsClient, instance=True)
+    monkeypatch.setattr(main, "get_trading_client", lambda: trading)
+    monkeypatch.setattr(main, "get_stock_data_client", lambda: stocks)
+    monkeypatch.setattr(main, "get_crypto_data_client", lambda: crypto)
+    monkeypatch.setattr(main, "get_news_client", lambda: news)
+    monkeypatch.setattr(main, "SectorMap", lambda: SectorMap(tmp_path / "sectors.csv"))
+    monkeypatch.setattr(SectorMap, "refresh", lambda self: False)
+    monkeypatch.setattr(proxy, "refresh", lambda: False)
     monkeypatch.setattr(main, "MarketStreams", FakeStreams)
     offline = {"state_path": tmp_path / "automation.json", "warm_cache": False}
     monkeypatch.setattr(
@@ -114,7 +137,14 @@ def lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeS
         "AlertCenter",
         lambda *args, **kwargs: AlertCenter(
             *args,
-            **{**kwargs, "path": tmp_path / "alerts.json", "log_path": tmp_path / "alerts.jsonl"},
+            **{
+                **kwargs,
+                "path": tmp_path / "alerts.json",
+                "log_path": tmp_path / "alerts.jsonl",
+                "client": httpx.Client(
+                    transport=httpx.MockTransport(lambda _: httpx.Response(503))
+                ),
+            },
         ),
     )
     monkeypatch.setattr(
