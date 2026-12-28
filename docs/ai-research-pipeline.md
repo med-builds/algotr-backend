@@ -8,8 +8,12 @@ Provide licensed vendor exports with the following contracts:
 
 - Bars: `security_id,open_at,close_at,available_at,open,close,volume`. Use immutable
   security identifiers, USD comparable total-return prices (including point-in-time
-  corporate-action adjustments), and actual volume. The benchmark's sessions define the
-  calendar; all securities must use that calendar. Supply enough history for warmup and
+  corporate-action adjustments), and actual volume. This US equity/ETF panel requires
+  the regular NYSE (XNYS) trading schedule from the existing exchange-calendars library:
+  every benchmark session between its endpoints must be present, with exact open and
+  close timestamps (including DST and early closes). All securities must use that same
+  calendar; continuous crypto bars or extended-hours data cannot be mixed into it.
+  Supply enough history for warmup and
   forward outcomes. Do not provide today's retrospectively adjusted history as if it were
   an as-known vintage.
 - Membership: `security_id,decision_at,available_at,eligible`. Complete historical snapshots,
@@ -53,7 +57,10 @@ python -m app.jobs ai-challenger elastic-net --input research-results/panel-TIME
 ```
 
 The panel CSV and adjacent JSON manifest include canonical input hashes, output hash,
-schema version, horizon, provenance and row count. When supplied, the manifest is
+schema version, session calendar and library version, horizon, provenance and row count.
+Version 1 manifests predate independent session validation and must be rebuilt before
+benchmarking. This check cannot prove the vendor's point-in-time adjustments or coverage
+outside the observed benchmark endpoints. When supplied, the manifest is
 checked against the exact CSV bytes and challenger configuration. Panel challengers
 now report matched momentum rank-IC comparison where the 21-session return is available.
 These are prediction metrics, not tradable portfolio returns. Optional

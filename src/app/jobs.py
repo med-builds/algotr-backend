@@ -135,7 +135,9 @@ def verify_panel_manifest(path: Path, config: challengers.Config, *, required: b
         return data
     manifest = json.loads(manifest_path.read_text())
     if (
-        manifest.get("schema_version") != 1
+        manifest.get("schema_version") != research_panel.PANEL_SCHEMA_VERSION
+        or manifest.get("session_calendar") != research_panel.SESSION_CALENDAR
+        or not manifest.get("session_calendar_version")
         or manifest.get("trading_eligible") is not False
         or manifest.get("panel_sha256") != hashlib.sha256(data).hexdigest()
         or manifest.get("horizon_sessions") != config.horizon

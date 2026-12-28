@@ -3,10 +3,14 @@
 import hashlib
 from dataclasses import dataclass
 
+import exchange_calendars as xc
 import numpy as np
 import pandas as pd
 
 from app.quant import regime_engine
+
+PANEL_SCHEMA_VERSION = 2
+SESSION_CALENDAR = "XNYS"
 
 
 @dataclass(frozen=True)
@@ -57,8 +61,9 @@ def build_panel(
 ) -> Panel:
     """One row per historically eligible security/decision; never drop missing labels.
 
-    The benchmark defines the exchange session calendar. Prices must be comparable
-    point-in-time total-return prices, including corporate actions and delisting outcomes.
+    The benchmark must cover the independent NYSE regular-session calendar without gaps.
+    Prices must be comparable point-in-time total-return prices, including corporate
+    actions and delisting outcomes.
     The caller must supply complete dated eligibility snapshots, not today's constituents.
     """
     if horizon not in (1, 5, 21) or not provenance.strip() or fundamental_ttl_days < 1:
@@ -92,8 +97,22 @@ def build_panel(
     if market.empty:
         raise ValueError("Blocked by data: missing benchmark calendar")
     calendar = pd.DatetimeIndex(market["open_at"])
-    if (market["close_at"].iloc[:-1].to_numpy() >= calendar[1:].to_numpy()).any():
-        raise ValueError("Overlapping benchmark sessions")
+    if len(calendar) < 2:
+        raise ValueError("Blocked by data: incomplete benchmark calendar")
+    # The observed benchmark is not an authoritative session list. A missing bar for
+    # every security would otherwise compress all rolling windows and forward horizons.
+    schedule = xc.get_calendar(
+        SESSION_CALENDAR, start=calendar[0].date(), end=calendar[-1].date()
+    ).schedule
+    if (
+        len(schedule) != len(calendar)
+        or not (pd.DatetimeIndex(schedule["open"]) == calendar).all()
+        or not (pd.DatetimeIndex(schedule["close"]) == pd.DatetimeIndex(market["close_at"])).all()
+    ):
+        raise ValueError(
+            "Blocked by data: benchmark does not match the XNYS regular-session calendar "
+            "(missing/extra session or incorrect open/close)"
+        )
     if not bars["open_at"].isin(calendar).all():
         raise ValueError("Bars outside benchmark calendar")
     closes = market.set_index("open_at")["close_at"]
@@ -240,7 +259,9 @@ def build_panel(
     return Panel(
         frame=frame,
         manifest={
-            "schema_version": 1,
+            "schema_version": PANEL_SCHEMA_VERSION,
+            "session_calendar": SESSION_CALENDAR,
+            "session_calendar_version": xc.__version__,
             "provenance": provenance,
             "benchmark": benchmark,
             "horizon_sessions": horizon,
