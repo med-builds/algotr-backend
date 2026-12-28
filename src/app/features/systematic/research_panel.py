@@ -15,6 +15,15 @@ class Panel:
     manifest: dict[str, object]
 
 
+def _require(frame: pd.DataFrame, columns: set[str], name: str) -> None:
+    missing = columns - set(frame.columns)
+    if missing or frame.empty:
+        raise ValueError(f"Blocked by data: empty {name} or missing columns {sorted(missing)}")
+    ids = frame["security_id"]
+    if ids.isna().any() or ids.astype(str).str.strip().eq("").any():
+        raise ValueError(f"Missing security_id in {name}")
+
+
 def _timestamps(frame: pd.DataFrame, names: tuple[str, ...]) -> pd.DataFrame:
     frame = frame.copy()
     for name in names:
@@ -54,6 +63,12 @@ def build_panel(
     """
     if horizon not in (1, 5, 21) or not provenance.strip() or fundamental_ttl_days < 1:
         raise ValueError("Invalid horizon, provenance or feature TTL")
+    _require(
+        bars,
+        {"security_id", "open_at", "close_at", "available_at", "open", "close", "volume"},
+        "bars",
+    )
+    _require(membership, {"security_id", "decision_at", "available_at", "eligible"}, "membership")
     hashes = {"bars": _hash(bars), "membership": _hash(membership)}
     bars = _timestamps(bars, ("open_at", "close_at", "available_at"))
     membership = _timestamps(membership, ("decision_at", "available_at"))
@@ -92,6 +107,7 @@ def build_panel(
     fundamental_groups = {}
     feature_names: list[str] = []
     if fundamentals is not None:
+        _require(fundamentals, {"security_id", "available_at"}, "fundamentals")
         hashes["fundamentals"] = _hash(fundamentals)
         fundamentals = _timestamps(fundamentals, ("available_at",))
         _unique(fundamentals, ["security_id", "available_at"])

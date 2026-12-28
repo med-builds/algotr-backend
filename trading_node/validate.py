@@ -147,44 +147,46 @@ def run(
             trader_id=TraderId("VALIDATOR-001"), logging=LoggerConfig(stdout_level=LogLevel.ERROR)
         )
     )
-    fee = Decimal(str(fee_bps)) / Decimal(10_000)
-    engine.add_venue(
-        venue=ALPACA_VENUE,
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.CASH,
-        starting_balances=[Money(CASH, USD)],
-        fee_model=MakerTakerFeeModel(maker_rate=fee, taker_rate=fee),
-    )
-    bar_types: list[BarType] = []
-    steps: dict[InstrumentId, Decimal] = {}
-    for symbol, rows in prices.groupby("symbol"):
-        instrument = instrument_of(str(symbol))
-        engine.add_instrument(instrument)
-        engine.add_data(bars_of(instrument, rows.sort_values("date"), legacy=legacy))
-        bar_types.append(daily_bar_type(instrument.id))
-        steps[instrument.id] = COIN_SIZE if "/" in str(symbol) else Decimal(1)
-    strategy = TrendRule(bar_types, window, steps, fee_rate=fee)
-    engine.add_strategy(strategy)
-    engine.run()
-    fills = engine.generate_order_fills_report()
-    commissions = 0.0 if fills.empty else sum(paid(item) for item in fills["commissions"])
-    result = {
-        "equity": [
-            [pd.Timestamp(stamp, tz="UTC").strftime("%Y-%m-%d"), value]
-            for stamp, value in strategy.equity
-        ],
-        "orders": strategy.orders,
-        "fills": 0 if fills.empty else len(fills),
-        "commissions": commissions,
-        "execution_assumptions": (
-            "legacy open/close only; assumed range and volume"
-            if legacy
-            else "recorded OHLCV; bar-based execution, not calibrated order-book liquidity"
-        ),
-        "trading_eligible": False,
-    }
-    engine.dispose()
-    return result
+    try:
+        fee = Decimal(str(fee_bps)) / Decimal(10_000)
+        engine.add_venue(
+            venue=ALPACA_VENUE,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money(CASH, USD)],
+            fee_model=MakerTakerFeeModel(maker_rate=fee, taker_rate=fee),
+        )
+        bar_types: list[BarType] = []
+        steps: dict[InstrumentId, Decimal] = {}
+        for symbol, rows in prices.groupby("symbol"):
+            instrument = instrument_of(str(symbol))
+            engine.add_instrument(instrument)
+            engine.add_data(bars_of(instrument, rows.sort_values("date"), legacy=legacy))
+            bar_types.append(daily_bar_type(instrument.id))
+            steps[instrument.id] = COIN_SIZE if "/" in str(symbol) else Decimal(1)
+        strategy = TrendRule(bar_types, window, steps, fee_rate=fee)
+        engine.add_strategy(strategy)
+        engine.run()
+        fills = engine.generate_order_fills_report()
+        commissions = 0.0 if fills.empty else sum(paid(item) for item in fills["commissions"])
+        result = {
+            "equity": [
+                [pd.Timestamp(stamp, tz="UTC").strftime("%Y-%m-%d"), value]
+                for stamp, value in strategy.equity
+            ],
+            "orders": strategy.orders,
+            "fills": 0 if fills.empty else len(fills),
+            "commissions": commissions,
+            "execution_assumptions": (
+                "legacy open/close only; assumed range and volume"
+                if legacy
+                else "recorded OHLCV; bar-based execution, not calibrated order-book liquidity"
+            ),
+            "trading_eligible": False,
+        }
+        return result
+    finally:
+        engine.dispose()
 
 
 def parity_summary(

@@ -120,3 +120,13 @@ policies under consistent frictions and chronological evaluation.
 
 No real historic dataset, delisting outcome feed, historical eligibility archive or
 broker execution sample is bundled; fixture tests establish software behavior only.
+
+### Input identity and reproducibility
+
+Security identifiers are opaque strings, including leading zeros and literal
+`NA`. Empty identifiers, missing required columns and empty input tables are
+rejected. Panel manifests additionally record SHA-256 digests of the exact
+source CSV bytes as `source_file_sha256`. The benchmark uses the exact bytes
+verified against the generated panel manifest, not a second read of a mutable
+file. These integrity checks do not certify the completeness, licensing or
+quality of a supplied historical dataset.

@@ -73,21 +73,30 @@ def main() -> None:
     )
     writer = StateWriter(engine(), redis_client=redis_client)
     writer.start()
-    writer.status(
-        "node",
-        {"state": "starting", "node": name, "mode": settings.alpaca_trading_mode},
-        announce=True,
-    )
-    streamed = [instrument_id_of(symbol) for symbol in settings.stream_symbols]
-    instruments = known_instruments(trading) | set(streamed)
-    factory = load(settings.node_factory)
-    node = cast(LiveNode, factory(settings, engine(), writer, name, sorted(instruments, key=str)))
+    node: LiveNode | None = None
     try:
+        writer.status(
+            "node",
+            {"state": "starting", "node": name, "mode": settings.alpaca_trading_mode},
+            announce=True,
+        )
+        streamed = [instrument_id_of(symbol) for symbol in settings.stream_symbols]
+        instruments = known_instruments(trading) | set(streamed)
+        factory = load(settings.node_factory)
+        node = cast(
+            LiveNode, factory(settings, engine(), writer, name, sorted(instruments, key=str))
+        )
         node.run()
     finally:
-        writer.status("node", {"state": "stopped", "node": name}, announce=True)
-        writer.flush()
-        writer.stop()
+        try:
+            if node is not None:
+                node.dispose()
+        finally:
+            try:
+                writer.status("node", {"state": "stopped", "node": name}, announce=True)
+                writer.flush()
+            finally:
+                writer.stop()
 
 
 if __name__ == "__main__":

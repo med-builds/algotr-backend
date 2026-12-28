@@ -1,10 +1,21 @@
-# Caddy in front of the algotr terminal. Serves on plain HTTP port 80 (no
-# domain, so no automatic HTTPS) and requires basic auth on every request,
-# because the terminal/API has no login of its own. The frontend container
-# proxies /api and /stream to the api service itself.
-:80 {
-	basic_auth /* {
+# Default host port is bound to VM loopback. Public access requires HTTPS.
+{$CADDY_SITE:http://:80} {
+	# Browsers cache Basic credentials; reject cross-origin requests (including
+	# WebSocket handshakes) and unsafe cross-site browser submissions.
+	@foreignOrigin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != ({http.request.scheme} + "://" + {http.request.hostport})`
+	@foreignWrite {
+		not method GET HEAD OPTIONS
+		header Sec-Fetch-Site cross-site
+		header Sec-Fetch-Site same-site
+	}
+	respond @foreignOrigin 403
+	respond @foreignWrite 403
+	basic_auth {
 		{$CADDY_USER} {$CADDY_PASSWORD_HASH}
 	}
-	reverse_proxy frontend:80
+	# Replace the external credential only after successful authentication.
+	# The internal bearer token is never sent to the browser.
+	reverse_proxy frontend:80 {
+		header_up Authorization "Bearer {env.API_AUTH_TOKEN}"
+	}
 }

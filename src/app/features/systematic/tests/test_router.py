@@ -401,6 +401,7 @@ def test_authenticated_paper_read_only_contracts(
         auth, "get_settings", lambda: SETTINGS.model_copy(update={"api_auth_token": token})
     )
     app.dependency_overrides[get_trading_client] = lambda: automation.trading
+    automation.trading.get_account.return_value["account_number"] = "PAfixture"  # type: ignore[attr-defined]
     monkeypatch.setattr(app.state, "automation", automation, raising=False)
     monkeypatch.setattr(app.state, "audit", automation.audit, raising=False)
     monkeypatch.setattr(
@@ -419,6 +420,7 @@ def test_authenticated_paper_read_only_contracts(
         headers = {"Authorization": f"Bearer {token}"}
         account = client.get("/account", headers=headers)
         assert account.status_code == 200 and account.json()["paper"] is True
+        assert account.json()["paper_verified"] is True
         paths = {
             "/positions": None,
             "/systematic/overview": "strategies",

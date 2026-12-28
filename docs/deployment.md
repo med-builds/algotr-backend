@@ -1,6 +1,6 @@
 # Deployment
 
-The backend and the terminal ([algotr-frontend](https://github.com/Melkabli05/algotr-frontend)) are built and shipped separately. The terminal only needs the API's address.
+The backend and the terminal ([algotr-frontend](https://github.com/med-builds/algotr-frontend)) are built and shipped separately. The terminal only needs the API's address.
 
 ## How the terminal reaches the API
 
@@ -16,7 +16,7 @@ cp .env.example .env     # ALPACA_API_KEY and ALPACA_API_SECRET (paper keys)
 docker compose up -d --build
 ```
 
-Starts Postgres, Redis, a one-off `migrate` job, the API (8000), the trading node, a Celery worker and beat, and the terminal (8080, built from the frontend repository's `main`). The terminal is at http://localhost:8080/ui/ (`/` redirects there). The node stays in `NODE_MODE=validate` until `.env` says otherwise. State lives in the `data`, `catalog`, `events`, `results` and `pgdata` volumes. `deploy/oracle/` adds a Caddy login for a public host.
+Starts Postgres, Redis, a one-off `migrate` job, the API (8000), the trading node, a Celery worker and beat, and the terminal (8080, built from the frontend repository's `main`). The terminal is at http://localhost:8080/ui/ (`/` redirects there). The node stays in `NODE_MODE=validate` until `.env` says otherwise. State lives in the `data`, `catalog`, `events`, `results` and `pgdata` volumes. `deploy/oracle/` adds authenticated access through an SSH tunnel or an optional HTTPS overlay; direct public HTTP is not supported.
 
 ## Helm
 

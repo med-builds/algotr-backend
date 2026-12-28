@@ -15,6 +15,7 @@ class Account(BaseModel):
     buying_power: float
     trading_blocked: bool
     paper: bool
+    paper_verified: bool
 
     @computed_field
     @property

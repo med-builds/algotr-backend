@@ -185,3 +185,68 @@ def test_regime_features_use_only_benchmark_history_at_decision() -> None:
             "feature_regime_volatile",
         ],
     ].sum() == pytest.approx(1)
+
+
+def test_csv_opaque_identifiers_and_source_manifest(tmp_path: Path) -> None:
+    import argparse
+    import hashlib
+
+    bars, membership = input_frames()
+    bars["security_id"] = bars["security_id"].replace({"market": "NA", "asset": "000123"})
+    membership["security_id"] = "000123"
+    bar_path, member_path = tmp_path / "bars.csv", tmp_path / "membership.csv"
+    bars.to_csv(bar_path, index=False)
+    membership.to_csv(member_path, index=False)
+    path = jobs.materialize_panel(
+        argparse.Namespace(
+            bars=bar_path,
+            membership=member_path,
+            fundamentals=None,
+            benchmark="NA",
+            horizon=5,
+            provenance="synthetic fixture",
+            regime_features=False,
+            results=tmp_path,
+        )
+    )
+    frame = jobs.read_csv_snapshot(path.read_bytes())
+    assert frame["symbol"].tolist() == ["000123"]
+    manifest = json.loads(path.with_suffix(".json").read_text())
+    assert manifest["source_file_sha256"] == {
+        "bars": hashlib.sha256(bar_path.read_bytes()).hexdigest(),
+        "membership": hashlib.sha256(member_path.read_bytes()).hexdigest(),
+    }
+    cfg = Config(model="elastic-net", since=date(2024, 3, 1), provenance="synthetic fixture")
+    verified = jobs.verify_panel_manifest(path, cfg, required=True)
+    path.write_text("modified")
+    assert jobs.read_csv_snapshot(verified)["symbol"].tolist() == ["000123"]
+
+
+def test_missing_and_blank_input_rejected() -> None:
+    bars, membership = input_frames()
+    with pytest.raises(ValueError, match="missing columns"):
+        build_panel(
+            bars.drop(columns="volume"),
+            membership,
+            benchmark="market",
+            horizon=5,
+            provenance="synthetic fixture",
+        )
+    with pytest.raises(ValueError, match="empty membership"):
+        build_panel(
+            bars, membership.iloc[:0], benchmark="market", horizon=5, provenance="synthetic fixture"
+        )
+    membership["security_id"] = " "
+    with pytest.raises(ValueError, match="Missing security_id"):
+        build_panel(bars, membership, benchmark="market", horizon=5, provenance="synthetic fixture")
+
+
+def test_offline_panel_does_not_refresh_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail() -> bool:
+        raise AssertionError("Offline job must not refresh database")
+
+    from app.features.systematic.catalog import STRATEGIES
+
+    monkeypatch.setattr(STRATEGIES, "refresh", fail)
+    with pytest.raises(SystemExit, match="0"):
+        jobs.main(["ai-panel", "--help"])
