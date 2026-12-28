@@ -25,3 +25,14 @@ Starts Postgres, Redis, a one-off `migrate` job, the API (8000), the trading nod
 ## Models
 
 The API image carries FinRL's environment. On start the API checks `data/models/finbert` and `data/models/kronos` and fetches what is missing in the background, each file checked against a pinned SHA-256, without delaying startup. `data/` is a volume, so it happens once. FinBERT's weights are CC BY-NC-SA 4.0 (non-commercial). `AUTO_FETCH_MODELS=false` (Helm: `config.autoFetchModels`) stops it; `uv run poe setup` fetches them by hand.
+
+### Opt-in authenticated browser integration
+
+With a disposable PostgreSQL database, built sibling frontend, Caddy, Node
+and the frontend's pinned Playwright Chromium installed, set
+`ALGOTR_FRONTEND_DIR` to the checkout and run
+`uv run --locked pytest -q -s tests/test_authenticated_browser.py`.
+The test uses the existing isolated database fixtures, a locally started
+gateway, and an explicitly fake paper broker. Only the ten supervised read
+contracts and built UI assets are served; other dependencies are deliberately
+unavailable. It never submits orders or verifies real paper fills.

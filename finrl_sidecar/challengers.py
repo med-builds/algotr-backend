@@ -24,7 +24,7 @@ def timestamps(frame: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFrame:
 
 def read_csv(path):
     return pd.read_csv(
-        path, converters=dict.fromkeys(("symbol", "tic", "security_id", "fill_id"), str)
+        path, converters=dict.fromkeys(("symbol", "tic", "security_id", "fill_id", "event_id"), str)
     )
 
 
@@ -246,7 +246,12 @@ def panel(job: dict) -> dict:
 
 
 def close_panel(raw: pd.DataFrame) -> pd.DataFrame:
-    if raw["date"].isna().any() or raw["tic"].isna().any() or raw.duplicated(["date", "tic"]).any():
+    if (
+        raw["date"].isna().any()
+        or raw["tic"].isna().any()
+        or raw["tic"].astype(str).str.strip().eq("").any()
+        or raw.duplicated(["date", "tic"]).any()
+    ):
         raise ValueError("Missing or duplicate date/ticker keys")
     raw = raw.copy()
     raw["date"] = pd.to_datetime(raw["date"], format="%Y-%m-%d", errors="raise")
@@ -375,7 +380,11 @@ EVENTS = (
 
 def event_split(raw: pd.DataFrame, since: str, cutoff: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     frame = timestamps(raw, ("published_at", "label_available_at"))
-    if frame["event_id"].isna().any() or frame["event_id"].duplicated().any():
+    if (
+        frame["event_id"].isna().any()
+        or frame["event_id"].astype(str).str.strip().eq("").any()
+        or frame["event_id"].duplicated().any()
+    ):
         raise ValueError("Missing or duplicate event IDs")
     if frame["text"].isna().any() or (frame["text"].str.strip() == "").any():
         raise ValueError("Missing event text")

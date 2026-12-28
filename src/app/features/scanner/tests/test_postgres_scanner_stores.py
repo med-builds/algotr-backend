@@ -92,7 +92,7 @@ def test_postgres_edgar_store_implements_filing_repository(database: sa.engine.E
     # Verify Edgar accepts PostgresEdgarStore directly.
     import httpx
 
-    edgar = Edgar("test@example.com", repo, http=httpx.Client())
+    edgar = Edgar("test@example.com", repo, http=httpx.Client(trust_env=False))
     edgar.http.close()
     assert edgar.store is repo
 

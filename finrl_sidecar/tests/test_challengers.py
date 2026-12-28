@@ -75,6 +75,22 @@ class Research(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "strictly after"):
             challengers.validate_panel(bad)
 
+    def test_opaque_identifiers_survive_csv_and_blank_ids_are_rejected(self):
+        raw = panel_data()
+        raw["symbol"] = raw["symbol"].replace({"A": "000123", "B": "NA"})
+        job = self.job(raw)
+        frame, _ = challengers.validate_panel(challengers.read_csv(job["files"]["data"]))
+        self.assertIn("000123", frame["symbol"].tolist())
+        self.assertIn("NA", frame["symbol"].tolist())
+        frame.loc[0, "symbol"] = ""
+        with self.assertRaisesRegex(ValueError, "Missing or duplicate"):
+            challengers.validate_panel(frame)
+        prices = bars()
+        prices["tic"] = prices["tic"].replace({"A": "000123", "B": "NA"})
+        job = self.job(prices)
+        closes = challengers.close_panel(challengers.read_csv(job["files"]["data"]))
+        self.assertEqual(list(closes.columns), ["000123", "NA"])
+
     def test_real_tabular_candidates(self):
         for model, dependency in (
             ("elastic-net", "sklearn"),

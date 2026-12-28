@@ -119,7 +119,8 @@ def read_csv_snapshot(data: bytes) -> pd.DataFrame:
     # IDs are opaque: preserve leading zeros and literal "NA"; numeric missing values
     # still use pandas' standard NA handling.
     return pd.read_csv(
-        BytesIO(data), converters=dict.fromkeys(("security_id", "symbol", "tic", "fill_id"), str)
+        BytesIO(data),
+        converters=dict.fromkeys(("security_id", "symbol", "tic", "fill_id", "event_id"), str),
     )
 
 
@@ -197,8 +198,9 @@ def evaluate_challenger(args: argparse.Namespace) -> Path:
 
 
 def calibrate_execution(args: argparse.Namespace) -> Path:
+    data = args.input.read_bytes()
     report = execution_calibration.calibrate(
-        read_csv_snapshot(args.input.read_bytes()),
+        read_csv_snapshot(data),
         cutoff=args.cutoff,
         as_of=args.as_of,
         provenance=args.provenance,
@@ -207,6 +209,7 @@ def calibrate_execution(args: argparse.Namespace) -> Path:
     results.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     path = results / f"execution-calibration-{stamp}.json"
+    report["source_file_sha256"] = hashlib.sha256(data).hexdigest()
     path.write_text(json.dumps(report, indent=2))
     return path
 

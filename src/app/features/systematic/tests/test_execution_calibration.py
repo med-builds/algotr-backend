@@ -60,3 +60,15 @@ def test_missing_fees_or_insufficient_samples_fail_closed() -> None:
     frame.loc[0, "fee_usd"] = float("nan")
     with pytest.raises(ValueError, match="Missing/nonfinite"):
         calibrate(frame, cutoff=cutoff, as_of=as_of, provenance="fixture")
+
+
+def test_blank_fill_identity_is_rejected() -> None:
+    frame = fills()
+    frame.loc[0, "fill_id"] = " "
+    with pytest.raises(ValueError, match="Missing fill_id"):
+        calibrate(
+            frame,
+            cutoff=datetime(2024, 2, 1, tzinfo=UTC),
+            as_of=datetime(2024, 2, 15, tzinfo=UTC),
+            provenance="synthetic fixture",
+        )
