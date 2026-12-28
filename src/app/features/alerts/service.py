@@ -18,6 +18,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import BaseModel, Field, computed_field
 
 from app.core import metrics
+from app.core.settings_revision import check_revision
 
 logger = logging.getLogger(__name__)
 
@@ -273,8 +274,17 @@ class AlertCenter:
 
     def save(self, settings: AlertSettings) -> AlertSettings:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(settings.model_dump_json(indent=2))
+        scratch = self.path.with_suffix(".json.tmp")
+        scratch.write_text(settings.model_dump_json(indent=2))
+        scratch.replace(self.path)
         return settings
+
+    def configure(self, settings: AlertSettings, expected: str) -> AlertSettings:
+        with self.lock:
+            before = self.settings()
+            check_revision(before, expected)
+            self.save(settings)
+            return before
 
     def recent(self, limit: int = 100) -> list[Alert]:
         if not self.log_path.exists():
@@ -526,18 +536,22 @@ class AlertCenter:
         """Fire and remove the price alerts the quote's mid has crossed."""
         if getattr(event, "type", None) != "quote":
             return
-        settings = self.settings()
-        mine = [item for item in settings.prices if item.symbol == event.symbol]
-        if not mine or not event.bid_price or not event.ask_price:
+        if not event.bid_price or not event.ask_price:
             return
         mid = (event.bid_price + event.ask_price) / 2
-        hit = [item for item in mine if (mid >= item.price) == item.above]
-        if not hit:
-            return
         with self.lock:
-            fresh = self.settings()
-            fresh.prices = [item for item in fresh.prices if item.id not in {h.id for h in hit}]
-            self.save(fresh)
+            settings = self.settings()
+            hit = [
+                item
+                for item in settings.prices
+                if item.symbol == event.symbol and (mid >= item.price) == item.above
+            ]
+            if not hit:
+                return
+            settings.prices = [
+                item for item in settings.prices if item.id not in {h.id for h in hit}
+            ]
+            self.save(settings)
         for item in hit:
             word = "above" if item.above else "below"
             self.raise_alert(

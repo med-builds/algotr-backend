@@ -56,3 +56,30 @@ def test_audit_log_factory_selects_backend(database: sa.engine.Engine) -> None:
     assert isinstance(pg, PostgresAuditLog)
     store: AuditStore = pg
     assert store.verify().valid is True
+
+
+def test_competing_postgres_limit_writers_cannot_both_replace_the_reviewed_default(
+    database: sa.engine.Engine,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.core.settings_revision import StaleSettingsError, revision
+
+    settings = Settings(alpaca_api_key="PKfixture", alpaca_api_secret="fixture")
+    base = defaults(settings)
+    tag = revision(base)
+    barrier = Barrier(2)
+
+    def change(value: float) -> str:
+        store = PostgresLimitStore(settings, database)
+        barrier.wait()
+        try:
+            store.replace(base.model_copy(update={"daily_loss": value}), tag)
+        except StaleSettingsError:
+            return "stale"
+        return "saved"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(change, (0.01, 0.02))) == ["saved", "stale"]
+    assert PostgresLimitStore(settings, database).get().daily_loss in (0.01, 0.02)

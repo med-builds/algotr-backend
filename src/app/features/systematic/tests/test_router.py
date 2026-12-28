@@ -44,6 +44,13 @@ def automation(client: TestClient, tmp_path: Path) -> Iterator[Automation]:
     yield built
 
 
+def update_config(client: TestClient, body: dict[str, Any]) -> Any:
+    current = client.get("/systematic/automation").json()
+    return client.put(
+        "/systematic/automation", json=body, headers={"If-Match": current["config_revision"]}
+    )
+
+
 def test_the_overview_has_everything_the_dashboard_shows(
     client: TestClient, automation: Automation, market: dict[str, str]
 ) -> None:
@@ -83,9 +90,9 @@ def test_the_sleeve_is_set_through_the_api_and_more_than_a_quarter_is_refused(
     client: TestClient, automation: Automation, market: dict[str, str]
 ) -> None:
     sleeve = {"mode": "shadow", "share": 0.2, "variant": "mom_12_1 top 10", "override": False}
-    saved = client.put("/systematic/automation", json={"sleeve": sleeve}).json()["config"]
+    saved = update_config(client, {"sleeve": sleeve}).json()["config"]
     assert saved["sleeve"] == sleeve
-    refused = client.put("/systematic/automation", json={"sleeve": {**sleeve, "share": 0.3}})
+    refused = update_config(client, {"sleeve": {**sleeve, "share": 0.3}})
     assert refused.status_code == 422
     assert client.get("/systematic/automation").json()["config"]["sleeve"] == sleeve
 
@@ -103,7 +110,7 @@ def test_automation_is_configured_then_deployed_through_the_api(
         "max_drawdown": 0.2,
         "engine": "alpaca",
     }
-    saved = client.put("/systematic/automation", json=body).json()["config"]
+    saved = update_config(client, body).json()["config"]
     assert saved == {
         **body,
         "automatic": False,
@@ -123,15 +130,13 @@ def test_automatic_choice_and_crypto_are_saved_without_naming_strategies(
     client: TestClient, automation: Automation
 ) -> None:
     body = {"mode": "dry-run", "automatic": True, "crypto": True, "engine": "nautilus"}
-    saved = client.put("/systematic/automation", json=body).json()["config"]
+    saved = update_config(client, body).json()["config"]
     assert (saved["automatic"], saved["crypto"], saved["engine"]) == (True, True, "nautilus")
 
 
 def test_strategies_are_deduplicated(client: TestClient, automation: Automation) -> None:
     body = {"mode": "off", "strategies": ["btc-trend-200", "btc-trend-200"]}
-    assert client.put("/systematic/automation", json=body).json()["config"]["strategies"] == [
-        "btc-trend-200"
-    ]
+    assert update_config(client, body).json()["config"]["strategies"] == ["btc-trend-200"]
 
 
 @pytest.mark.parametrize(
@@ -148,14 +153,14 @@ def test_strategies_are_deduplicated(client: TestClient, automation: Automation)
 def test_invalid_automation_settings_are_rejected(
     client: TestClient, automation: Automation, body: dict[str, Any]
 ) -> None:
-    assert client.put("/systematic/automation", json=body).status_code == 422
+    assert update_config(client, body).status_code == 422
 
 
 def test_trading_a_live_account_is_refused_until_the_settings_open_it(
     client: TestClient, automation: Automation
 ) -> None:
     automation.settings = LIVE_SETTINGS
-    response = client.put("/systematic/automation", json={"mode": "paper"})
+    response = update_config(client, {"mode": "paper"})
     assert response.status_code == 422
     assert "ALPACA_TRADING_MODE=live" in response.json()["detail"]
 
@@ -164,7 +169,7 @@ def test_a_halted_automation_is_resumed_through_the_api(
     client: TestClient, automation: Automation, market: dict[str, str], database: Engine
 ) -> None:
     automation.trading.get_all_positions.return_value = [position("BTCUSD", 0.1, 80_000)]  # type: ignore[attr-defined]
-    client.put("/systematic/automation", json={"mode": "dry-run", "max_drawdown": 0.05})
+    update_config(client, {"mode": "dry-run", "max_drawdown": 0.05})
     automation.state.halted = "drawdown 6.0% reached the 5% limit"
     status = client.get("/systematic/automation").json()
     assert status["halted"].startswith("drawdown")
@@ -377,7 +382,7 @@ def test_a_name_no_strategy_has_is_refused_everywhere_it_can_be_given(
     client: TestClient, automation: Automation, market: dict[str, str]
 ) -> None:
     assert client.get("/systematic/strategies/martingale/stats").status_code == 404
-    settings = client.put("/systematic/automation", json={"strategies": ["martingale"]})
+    settings = update_config(client, {"strategies": ["martingale"]})
     assert settings.status_code == 422 and "martingale" in settings.json()["detail"]
     from pydantic import ValidationError
 
@@ -442,8 +447,45 @@ def test_authenticated_paper_read_only_contracts(
                 assert field in body, path
             if path == "/systematic/readiness":
                 assert body["authorization_verified"] is False
+                cash_check = next(
+                    c for c in body["checks"] if c["name"] == "Cash and long-only account"
+                )
+                assert cash_check["state"] == "clear"
             if path == "/systematic/automation":
                 assert body["config"]["mode"] == "off"
+        automation.trading.get_account.return_value["account_number"] = ""  # type: ignore[attr-defined]
+        unverified = client.get("/systematic/readiness", headers=headers).json()
+        cash_check = next(
+            c for c in unverified["checks"] if c["name"] == "Cash and long-only account"
+        )
+        assert cash_check["state"] == "unknown"
+        assert unverified["authorization_verified"] is False
+        automation.trading.get_account.return_value["cash"] = "-1"  # type: ignore[attr-defined]
+        negative = client.get("/systematic/readiness", headers=headers).json()
+        cash_check = next(
+            c for c in negative["checks"] if c["name"] == "Cash and long-only account"
+        )
+        assert cash_check["state"] == "blocked"
         automation.trading.submit_order.assert_not_called()  # type: ignore[attr-defined]
     finally:
         desk.stop()
+
+
+def test_stale_automation_config_cannot_publish_or_audit_over_newer_settings(
+    client: TestClient, automation: Automation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = client.get("/systematic/automation").json()
+    headers = {"If-Match": current["config_revision"]}
+    published = []
+    monkeypatch.setattr(automation, "publish", lambda: published.append(automation.state.config))
+    first = client.put("/systematic/automation", json={"allocation": 0.2}, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["config_revision"] != current["config_revision"]
+    assert (
+        client.put("/systematic/automation", json={"allocation": 0.3}, headers=headers).status_code
+        == 412
+    )
+    assert client.put("/systematic/automation", json={"allocation": 0.3}).status_code == 428
+    assert automation.state.config.allocation == 0.2
+    assert len(published) == 1
+    assert len([e for e in automation.audit.entries() if e.kind == "settings-change"]) == 1

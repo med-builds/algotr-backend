@@ -20,6 +20,7 @@ from app.core.agents import ENSEMBLE, AgentSignal
 from app.core.compliance import KillState
 from app.core.drift import SizingGuard, StageGate
 from app.core.settings import Settings
+from app.core.settings_revision import check_revision
 from app.core.sleeve import Sleeve, SleeveProvider
 from app.features.portfolio import service as portfolio
 from app.features.systematic import execution, lab, nav, rebalance, research, targets
@@ -137,7 +138,7 @@ class Automation:
             runs=list(reversed(self.state.runs)),
         )
 
-    def configure(self, config: AutomationConfig) -> AutomationStatus:
+    def configure(self, config: AutomationConfig, expected: str | None = None) -> AutomationStatus:
         """Save the settings; switching automation on deploys immediately instead of at 00:05."""
         live = not self.settings.alpaca_paper
         if config.mode == "paper" and live and self.settings.alpaca_trading_mode != "live":
@@ -145,6 +146,7 @@ class Automation:
                 "This is a live account; set ALPACA_TRADING_MODE=live to let the autopilot trade it"
             )
         with self.lock:
+            check_revision(self.state.config, expected)
             switched_on = self.state.config.mode == "off" and config.mode != "off"
             changed = config != self.state.config
             before = self.state.config

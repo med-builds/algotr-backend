@@ -5,6 +5,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from requests import RequestException
 
+from app.core.settings_revision import StaleSettingsError
+
 REJECTED_STATUSES = {400, 403, 404, 422}
 
 
@@ -25,6 +27,10 @@ def broker_message(exc: APIError) -> str:
 
 
 def install_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(StaleSettingsError)
+    async def settings_changed(_: Request, exc: StaleSettingsError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc), "code": "stale_settings"}, status_code=412)
+
     @app.exception_handler(RefusedError)
     async def request_refused(_: Request, exc: RefusedError) -> JSONResponse:
         body: dict[str, Any] = {"detail": exc.detail}

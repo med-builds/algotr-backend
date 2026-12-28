@@ -20,6 +20,7 @@ from starlette.types import Receive, Scope, Send
 from app.core import auth
 from app.core.broker import get_trading_client
 from app.core.limits import LimitStore
+from app.features.alerts.service import AlertCenter, Mail
 from app.features.risk.sectors import SectorMap
 from app.features.systematic.automation import Automation
 from app.features.systematic.runs import BacktestDesk
@@ -36,6 +37,8 @@ CONTRACTS = {
     "/positions",
     "/systematic/overview",
     "/systematic/automation",
+    "/settings/limits",
+    "/alerts/settings",
     "/risk/summary",
     "/systematic/backtests",
     "/systematic/ai-benchmarks",
@@ -80,6 +83,8 @@ def test_authenticated_browser(
         app.state, "limits", LimitStore(SETTINGS, tmp_path / "limits.json"), raising=False
     )
     monkeypatch.setattr(app.state, "sectors", SectorMap(tmp_path / "sectors.csv"), raising=False)
+    center = AlertCenter(Mail(), tmp_path / "alerts.json", tmp_path / "alerts.jsonl")
+    monkeypatch.setattr(app.state, "alerts", center, raising=False)
     desk = BacktestDesk(
         automation.stocks, automation.crypto, automation.audit, tmp_path / "backtests.json"
     )
@@ -182,3 +187,4 @@ def test_authenticated_browser(
         server.should_exit = True
         thread.join(timeout=10)
         desk.stop()
+        center.client.close()
