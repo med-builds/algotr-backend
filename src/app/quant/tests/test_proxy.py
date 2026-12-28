@@ -65,10 +65,21 @@ def test_the_file_is_stale_when_missing_or_older_than_five_weeks(tmp_path: Path)
     assert proxy.stale(path)
 
 
-def test_a_failed_refresh_keeps_the_last_good_file(tmp_path: Path) -> None:
+def test_a_failed_refresh_keeps_the_last_good_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "us-market.csv"
     proxy.download(path, client_serving(archive()))
     old = (datetime.now(UTC) - timedelta(days=40)).timestamp()
     os.utime(path, (old, old))
+    before = path.read_bytes()
+    download = proxy.download
+
+    def unavailable(target: Path) -> pd.Series:
+        with client_serving(b"", status=503) as client:
+            return download(target, client)
+
+    monkeypatch.setattr(proxy, "download", unavailable)
     assert proxy.refresh(path) is False
+    assert path.read_bytes() == before
     assert proxy.market(path) is not None
