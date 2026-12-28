@@ -23,14 +23,15 @@ def prices(days: int = 520) -> pd.DataFrame:
     frames = []
     for offset, tic in enumerate(ASSETS):
         close = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.01, days)))
+        opened = close * (1 + rng.normal(0, 0.002, days))
         frames.append(
             pd.DataFrame(
                 {
                     "date": index.strftime("%Y-%m-%d"),
                     "tic": tic,
-                    "open": close * (1 + rng.normal(0, 0.002, days)),
-                    "high": close * 1.004,
-                    "low": close * 0.996,
+                    "open": opened,
+                    "high": np.maximum(opened, close) * 1.004,
+                    "low": np.minimum(opened, close) * 0.996,
                     "close": close,
                     "volume": 1_000_000 + 10_000 * offset,
                 }

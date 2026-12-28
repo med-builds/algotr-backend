@@ -389,8 +389,9 @@ def test_the_real_finrl_runs_end_to_end_in_its_sidecar_on_synthetic_prices(
         base = closes if symbols == SPEC.universe else market(1000, 8, symbols)
         frame = base.reset_index(names="date").melt("date", var_name="tic", value_name="close")
         frame["date"] = frame["date"].dt.strftime("%Y-%m-%d")
-        for column in ("open", "high", "low"):
-            frame[column] = frame["close"] * 1.001
+        frame["open"] = frame["close"] * 1.001
+        frame["high"] = frame["open"] * 1.001
+        frame["low"] = frame["close"] * 0.999
         frame["volume"] = 1_000_000
         return frame
 

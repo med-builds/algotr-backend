@@ -24,7 +24,7 @@ Starts Postgres, Redis, a one-off `migrate` job, the API (8000), the trading nod
 
 ## Models
 
-The API image carries FinRL's environment. On start the API checks `data/models/finbert` and `data/models/kronos` and fetches what is missing in the background, each file checked against a pinned SHA-256, without delaying startup. `data/` is a volume, so it happens once. FinBERT's weights are CC BY-NC-SA 4.0 (non-commercial). `AUTO_FETCH_MODELS=false` (Helm: `config.autoFetchModels`) stops it; `uv run poe setup` fetches them by hand.
+The API image carries FinRL's environment. On start the API checks `data/models/finbert` and `data/models/kronos` and fetches what is missing in the background, each file checked against a pinned SHA-256, without delaying startup. `data/` is a volume, so it happens once. FinBERT's weights are CC BY-NC-SA 4.0 (non-commercial). `AUTO_FETCH_MODELS=false` (Helm: `config.autoFetchModels`) stops it; `uv run poe setup` fetches them by hand. For Kronos, research inference copies only the pinned model, tokenizer and source files into a private temporary snapshot; it verifies every staged SHA-256 and the revision manifest before importing code or loading weights. Unlisted files are never copied. The host refuses a zero-shot evaluation starting before 2025-09-10; this is a conservative release cutoff, not proof of independent or profitable performance. Use verified post-release historical data for benchmarking.
 
 ### Opt-in authenticated browser integration
 

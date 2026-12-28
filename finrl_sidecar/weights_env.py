@@ -73,8 +73,8 @@ def asset_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     as neutral (0).
     """
     close = wide(frame, "close")
-    returns = close.pct_change()
-    blocks = {f"ret_{days}": close.pct_change(days) for days in LOOKBACKS}
+    returns = close.pct_change(fill_method=None)
+    blocks = {f"ret_{days}": close.pct_change(days, fill_method=None) for days in LOOKBACKS}
     blocks["vol_20"] = returns.rolling(20).std()
     blocks["macd"] = wide(frame, "macd") / close
     bands = wide(frame, "boll_ub") - wide(frame, "boll_lb")
@@ -89,8 +89,14 @@ def asset_features(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     if "sentiment" in frame.columns:
         features["sentiment"] = wide(frame, "sentiment").mean(axis=1).fillna(0.0)
         features["news_risk"] = ((wide(frame, "news_risk").mean(axis=1) - 1) / 4).fillna(0.0)
-    days = features.dropna().index.intersection(returns.dropna().index)
-    return features.loc[days], returns.loc[days]
+    valid = np.isfinite(features).all(axis=1) & np.isfinite(returns).all(axis=1)
+    usable = valid.iloc[max(LOOKBACKS) :]
+    if usable.empty:
+        raise ValueError("Blocked by data: no complete agent feature sessions after warm-up")
+    first = usable.index[0]
+    if not usable.all():
+        raise ValueError("Blocked by data: missing or invalid agent features after warm-up")
+    return features.loc[first:], returns.loc[first:]
 
 
 class WeightsEnv(gym.Env):
