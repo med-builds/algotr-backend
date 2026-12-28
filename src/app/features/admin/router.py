@@ -1,14 +1,23 @@
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
-from app.core.limits import LimitStore, RiskLimits
+from app.core.limits import LimitStore, PostgresLimitStore, RiskLimits
+from app.core.settings_revision import CONDITIONAL_RESPONSES, require_revision, revision
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
 
-def store_of(request: Request) -> LimitStore:
-    found: LimitStore = request.app.state.limits
+class RiskLimitsView(RiskLimits):
+    settings_revision: str
+
+
+def view(limits: RiskLimits) -> RiskLimitsView:
+    return RiskLimitsView(**limits.model_dump(), settings_revision=revision(limits))
+
+
+def store_of(request: Request) -> LimitStore | PostgresLimitStore:
+    found: LimitStore | PostgresLimitStore = request.app.state.limits
     return found
 
 
@@ -27,26 +36,30 @@ def changed(request: Request, before: RiskLimits, after: RiskLimits) -> None:
 
 
 @router.get("/limits")
-def read_limits(request: Request) -> RiskLimits:
-    """The limits every buy is checked against now."""
-    return store_of(request).get()
+def read_limits(request: Request) -> RiskLimitsView:
+    """The limits every buy is checked against now, with their write revision."""
+    return view(store_of(request).get())
 
 
-@router.put("/limits")
-def put_limits(request: Request, limits: RiskLimits) -> RiskLimits:
-    """Save new limits; the change is written to the audit log with what it replaced."""
+@router.put("/limits", responses=CONDITIONAL_RESPONSES)
+def put_limits(
+    request: Request, limits: RiskLimits, expected: Annotated[str, Depends(require_revision)]
+) -> RiskLimitsView:
+    """Save only the reviewed limits; audit the actual replaced values."""
     store = store_of(request)
-    before = store.get()
-    saved = store.set(limits)
-    changed(request, before, saved)
-    return saved
+    with store.lock:
+        before, saved = store.replace(limits, expected)
+        changed(request, before, saved)
+    return view(saved)
 
 
-@router.delete("/limits")
-def reset_limits(request: Request) -> RiskLimits:
-    """Go back to the limits in the environment."""
+@router.delete("/limits", responses=CONDITIONAL_RESPONSES)
+def reset_limits(
+    request: Request, expected: Annotated[str, Depends(require_revision)]
+) -> RiskLimitsView:
+    """Reset only the reviewed limits to the environment defaults."""
     store = store_of(request)
-    before = store.get()
-    after = store.reset()
-    changed(request, before, after)
-    return after
+    with store.lock:
+        before, after = store.replace(None, expected)
+        changed(request, before, after)
+    return view(after)

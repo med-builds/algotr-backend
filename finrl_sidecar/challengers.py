@@ -22,13 +22,23 @@ def timestamps(frame: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFrame:
     return frame
 
 
+def read_csv(path):
+    return pd.read_csv(
+        path, converters=dict.fromkeys(("symbol", "tic", "security_id", "fill_id", "event_id"), str)
+    )
+
+
 def validate_panel(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     columns = ("decision_at", "feature_available_at", "label_available_at")
     frame = timestamps(raw, columns)
     features = sorted(c for c in frame if c.startswith(FEATURE_PREFIX) and c not in columns)
     if not features:
         raise ValueError("Provide at least one feature_ column")
-    if frame["symbol"].isna().any() or frame.duplicated(["decision_at", "symbol"]).any():
+    if (
+        frame["symbol"].isna().any()
+        or frame["symbol"].astype(str).str.strip().eq("").any()
+        or frame.duplicated(["decision_at", "symbol"]).any()
+    ):
         raise ValueError("Missing or duplicate decision/symbol keys")
     if not pd.api.types.is_bool_dtype(frame["eligible"]) or frame["eligible"].isna().any():
         raise ValueError("eligible must be a point-in-time boolean")
@@ -148,7 +158,7 @@ def ranking_metrics(frame: pd.DataFrame, regression: bool) -> dict:
 def panel(job: dict) -> dict:
     params = job["params"]
     name = params["model"]
-    frame, features = validate_panel(pd.read_csv(job["files"]["data"]))
+    frame, features = validate_panel(read_csv(job["files"]["data"]))
     if name not in PANEL_MODELS:
         raise ValueError("Unsupported panel model")
     predictions, windows = [], []
@@ -236,7 +246,12 @@ def panel(job: dict) -> dict:
 
 
 def close_panel(raw: pd.DataFrame) -> pd.DataFrame:
-    if raw["date"].isna().any() or raw["tic"].isna().any() or raw.duplicated(["date", "tic"]).any():
+    if (
+        raw["date"].isna().any()
+        or raw["tic"].isna().any()
+        or raw["tic"].astype(str).str.strip().eq("").any()
+        or raw.duplicated(["date", "tic"]).any()
+    ):
         raise ValueError("Missing or duplicate date/ticker keys")
     raw = raw.copy()
     raw["date"] = pd.to_datetime(raw["date"], format="%Y-%m-%d", errors="raise")
@@ -290,7 +305,7 @@ def forecast_model(name: str, path: str):
 
 def forecast(job: dict, load=forecast_model) -> dict:
     params = job["params"]
-    closes = close_panel(pd.read_csv(job["files"]["data"]))
+    closes = close_panel(read_csv(job["files"]["data"]))
     since = pd.Timestamp(params["since"])
     cutoff = pd.Timestamp(params["artifact_cutoff"])
     if since <= cutoff:
@@ -365,7 +380,11 @@ EVENTS = (
 
 def event_split(raw: pd.DataFrame, since: str, cutoff: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     frame = timestamps(raw, ("published_at", "label_available_at"))
-    if frame["event_id"].isna().any() or frame["event_id"].duplicated().any():
+    if (
+        frame["event_id"].isna().any()
+        or frame["event_id"].astype(str).str.strip().eq("").any()
+        or frame["event_id"].duplicated().any()
+    ):
         raise ValueError("Missing or duplicate event IDs")
     if frame["text"].isna().any() or (frame["text"].str.strip() == "").any():
         raise ValueError("Missing event text")
@@ -406,7 +425,7 @@ def events(job: dict) -> dict:
     if not params.get("training_data_license"):
         raise ValueError("Training data licensing must be explicitly documented")
     train, test = event_split(
-        pd.read_csv(job["files"]["data"]),
+        read_csv(job["files"]["data"]),
         params["since"],
         params["artifact_cutoff"],
     )
@@ -514,7 +533,7 @@ def recurrent(job: dict) -> dict:
     from weights_env import WeightsEnv
 
     params = job["params"]
-    features, moves = causal_prices(pd.read_csv(job["files"]["data"]))
+    features, moves = causal_prices(read_csv(job["files"]["data"]))
     if moves.shape[1] < 2:
         raise ValueError("At least two aligned assets required")
     cost = params["cost_bps"] / 10000
@@ -579,7 +598,7 @@ def recurrent(job: dict) -> dict:
 
 def ensemble(job: dict) -> dict:
     """Full-information fixed-share on precomputed net strategy returns, not executable P&L."""
-    frame = pd.read_csv(job["files"]["data"])
+    frame = read_csv(job["files"]["data"])
     if frame["date"].duplicated().any():
         raise ValueError("Duplicate return dates")
     frame["date"] = pd.to_datetime(frame["date"], format="%Y-%m-%d", errors="raise")

@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import RLock
 
 import sqlalchemy as sa
 from pydantic import BaseModel, Field, ValidationError
@@ -6,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 
 from app.core.settings import Settings
+from app.core.settings_revision import check_revision
 from app.core.tables import risk_limits
 
 PATH = Path("data/limits.json")
@@ -41,6 +43,7 @@ class LimitStore:
     def __init__(self, settings: Settings, path: Path = PATH) -> None:
         self.settings = settings
         self.path = path
+        self.lock = RLock()
 
     def get(self) -> RiskLimits:
         try:
@@ -48,16 +51,26 @@ class LimitStore:
         except (FileNotFoundError, ValidationError):
             return defaults(self.settings)
 
+    def replace(
+        self, limits: RiskLimits | None, expected: str | None = None
+    ) -> tuple[RiskLimits, RiskLimits]:
+        with self.lock:
+            before = self.get()
+            check_revision(before, expected)
+            if limits is None:
+                self.path.unlink(missing_ok=True)
+                return before, defaults(self.settings)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            scratch = self.path.with_suffix(".json.tmp")
+            scratch.write_text(limits.model_dump_json(indent=2))
+            scratch.replace(self.path)
+            return before, limits
+
     def set(self, limits: RiskLimits) -> RiskLimits:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        scratch = self.path.with_suffix(".json.tmp")
-        scratch.write_text(limits.model_dump_json(indent=2))
-        scratch.replace(self.path)
-        return limits
+        return self.replace(limits)[1]
 
     def reset(self) -> RiskLimits:
-        self.path.unlink(missing_ok=True)
-        return self.get()
+        return self.replace(None)[1]
 
 
 class PostgresLimitStore:
@@ -66,6 +79,7 @@ class PostgresLimitStore:
     def __init__(self, settings: Settings, engine: Engine) -> None:
         self.settings = settings
         self.engine = engine
+        self.lock = RLock()
 
     def get(self) -> RiskLimits:
         with self.engine.connect() as connection:
@@ -76,19 +90,36 @@ class PostgresLimitStore:
             return defaults(self.settings)
         return RiskLimits.model_validate(row)
 
-    def set(self, limits: RiskLimits) -> RiskLimits:
-        payload = limits.model_dump()
-        statement = insert(risk_limits).values(id=1, limits=payload, updated=sa.func.now())
-        with self.engine.begin() as connection:
+    def replace(
+        self, limits: RiskLimits | None, expected: str | None = None
+    ) -> tuple[RiskLimits, RiskLimits]:
+        with self.lock, self.engine.begin() as connection:
+            # Serialize conditional and internal writes, including when the singleton row
+            # does not yet exist. Row locking alone cannot protect a missing row.
+            connection.execute(
+                sa.text("select pg_advisory_xact_lock(hashtext(:name))"),
+                {"name": "algotr:risk-limits"},
+            )
+            row = connection.execute(
+                sa.select(risk_limits.c.limits).where(risk_limits.c.id == 1)
+            ).scalar_one_or_none()
+            before = defaults(self.settings) if row is None else RiskLimits.model_validate(row)
+            check_revision(before, expected)
+            if limits is None:
+                connection.execute(sa.delete(risk_limits).where(risk_limits.c.id == 1))
+                return before, defaults(self.settings)
+            payload = limits.model_dump()
+            statement = insert(risk_limits).values(id=1, limits=payload, updated=sa.func.now())
             connection.execute(
                 statement.on_conflict_do_update(
                     index_elements=[risk_limits.c.id],
                     set_={"limits": payload, "updated": sa.func.now()},
                 )
             )
-        return limits
+            return before, limits
+
+    def set(self, limits: RiskLimits) -> RiskLimits:
+        return self.replace(limits)[1]
 
     def reset(self) -> RiskLimits:
-        with self.engine.begin() as connection:
-            connection.execute(sa.delete(risk_limits).where(risk_limits.c.id == 1))
-        return defaults(self.settings)
+        return self.replace(None)[1]

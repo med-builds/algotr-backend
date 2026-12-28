@@ -104,6 +104,8 @@ def evaluate(
     if not sidecar.available():
         raise sidecar.SidecarUnavailableError("Set FinRL up first: uv run poe finrl-setup")
     config = config or AiConfig()
+    if config.kronos and pd.Timestamp(config.kronos_since) < pd.Timestamp(KRONOS_SINCE):
+        raise ValueError(f"Kronos evaluations must start on or after {KRONOS_SINCE}")
     if config.kronos and not (KRONOS_DIR / "revision.json").exists():
         raise sidecar.SidecarUnavailableError("Fetch Kronos first: uv run poe kronos-setup")
     started = time.monotonic()

@@ -93,13 +93,13 @@ services:
     command: ["celery", "-A", "app.worker", "beat", "--loglevel", "INFO"]
 
   frontend:
-    build: https://github.com/Melkabli05/algotr-frontend.git#main
+    build: https://github.com/med-builds/algotr-frontend.git#main
     image: algotr-frontend
     restart: unless-stopped
     environment:
       API_UPSTREAM: api:8000
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       - api
 

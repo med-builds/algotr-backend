@@ -227,3 +227,11 @@ def test_kronos_needs_its_files_fetched_first(
     monkeypatch.setattr(agent_lab, "KRONOS_DIR", tmp_path)
     with pytest.raises(sidecar.SidecarUnavailableError, match="kronos-setup"):
         agent_lab.evaluate(STOCKS, CRYPTO, log, AiConfig(kronos=True))
+
+
+def test_kronos_research_cannot_claim_pre_artifact_evaluation(
+    monkeypatch: pytest.MonkeyPatch, log: audit.AuditLog
+) -> None:
+    monkeypatch.setattr(sidecar, "available", lambda: True)
+    with pytest.raises(ValueError, match="evaluations must start"):
+        agent_lab.evaluate(STOCKS, CRYPTO, log, AiConfig(kronos=True, kronos_since="2024-01-01"))

@@ -17,6 +17,12 @@ The existing independent pre-trade risk and Shariah checks, broker and node gate
 
 `GET /systematic/readiness` consolidates time-stamped observations of automation configuration, broker/cash/holdings, node heartbeat, breakers, model drift/registry, strategy stages, completed daily-bar quality, recorded AAOIFI verdicts, reconciliation and audit integrity. Unknown or missing evidence remains unknown. This is an informational report, not a trading permission: `authorization_verified` is always false. Do not treat an empty audit log, healthy heartbeat or production model registration as trading authorization.
 
+## Conditional operator settings
+
+The operator reviews a particular configuration, not a changing runtime status. `GET /settings/limits` and `GET /alerts/settings` return `settings_revision`; `GET /systematic/automation` and the overview status return `config_revision`. Send the exact quoted value via `If-Match` on PUT for these three settings and DELETE for risk-limit reset. Missing headers return 428, mismatched revisions return 412, and neither case persists or audits a settings change. Wildcards and weak tags are not accepted. The revisions cover the settings payload only, not the entire HTTP representation. Older write clients must upgrade. Emergency halt/resume and price-alert creation/deletion retain their existing specialized operations.
+
+Risk-limit replacement is serialized in PostgreSQL, including absent singleton rows. The file-backed settings stores and runtime application of risk limits retain the single API-process deployment assumption; do not scale them horizontally without shared state and cross-process coordination. The frontend captures the reviewed revision, preserves drafts during refresh, and requires review again after a conflict. Deploy frontend and backend together to avoid temporarily disabling settings writes.
+
 ## Verification
 
 The database integration tests use isolated PostgreSQL and synthetic fixtures; no test result is a financial result. The frontend alignment branch generates OpenAPI against the matching backend PR, while frontend main checks backend main. The frontend CI browser smoke uses a disposable database, dummy broker account, scheduler-disabled backend, real HTTP requests and Chromium. Other external services are deliberately unavailable in this smoke; it does not verify external market-data entitlements or paper/live venue execution.

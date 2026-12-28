@@ -246,5 +246,9 @@ def build(
         instrument_id_of(symbol) for item in deployed(engine) for symbol in item.spec.universe
     }
     node = venue_node(settings, sorted({*instrument_ids, *deployed_ids}, key=str))
-    add_platform(node, settings, engine, writer, name)
+    try:
+        add_platform(node, settings, engine, writer, name)
+    except BaseException:
+        node.dispose()
+        raise
     return node

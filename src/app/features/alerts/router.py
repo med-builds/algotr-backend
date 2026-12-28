@@ -3,8 +3,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
+from app.core.settings_revision import CONDITIONAL_RESPONSES, require_revision, revision
 from app.features.alerts.service import (
     KINDS,
     TIERS,
@@ -48,6 +49,11 @@ class SettingsView(BaseModel):
     email_ready: bool
     email_to: str | None
 
+    @computed_field
+    @property
+    def settings_revision(self) -> str:
+        return revision(self.settings)
+
 
 @router.get("")
 def read_alerts(center: Center, limit: Annotated[int, Query(ge=1, le=500)] = 100) -> list[Alert]:
@@ -67,11 +73,15 @@ def read_settings(center: Center) -> SettingsView:
     )
 
 
-@router.put("/settings")
-def put_settings(request: Request, center: Center, settings: AlertSettings) -> SettingsView:
+@router.put("/settings", responses=CONDITIONAL_RESPONSES)
+def put_settings(
+    request: Request,
+    center: Center,
+    settings: AlertSettings,
+    expected: Annotated[str, Depends(require_revision)],
+) -> SettingsView:
     """Save which channels each kind of alert uses; critical kinds stay on every channel."""
-    before = center.settings()
-    center.save(settings)
+    before = center.configure(settings, expected)
     request.app.state.audit.record(
         "settings-change",
         {"area": "alerts", "before": before.model_dump(), "after": settings.model_dump()},

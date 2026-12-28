@@ -16,7 +16,10 @@ TIMEFRAMES: dict[Period, str] = {"1D": "5Min", "1W": "1H", "1M": "1D", "3M": "1D
 
 
 def get_account(trading: TradingClient, paper: bool) -> Account:
-    return Account(**dict(trading.get_account()), paper=paper)
+    account = dict(trading.get_account())
+    # Match the node credential check; never infer paper from host configuration alone.
+    number = str(account.get("account_number") or "")
+    return Account(**account, paper=paper, paper_verified=paper and number.upper().startswith("PA"))
 
 
 def list_positions(trading: TradingClient) -> list[Position]:

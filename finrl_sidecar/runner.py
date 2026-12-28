@@ -46,34 +46,71 @@ def sharpe(returns: list[float]) -> float:
     return float(series.mean() / series.std() * np.sqrt(252)) if series.std() > 0 else 0.0
 
 
+def validated_candles(raw: pd.DataFrame, consumer: str) -> pd.DataFrame:
+    """Keep a fixed, synchronized universe; never synthesize a candle or drop an asset."""
+    columns = ["open", "high", "low", "close", "volume"]
+    if raw.empty or not {"tic", "date", *columns}.issubset(raw.columns):
+        raise ValueError(f"Blocked by data: {consumer} requires complete OHLCV candles")
+    raw = raw.copy()
+    if raw[["tic", "date"]].isna().any().any() or raw["tic"].astype(str).str.strip().eq("").any():
+        raise ValueError(f"Missing {consumer} symbol or session")
+    raw["date"] = pd.to_datetime(raw["date"], format="%Y-%m-%d", errors="raise")
+    if raw.duplicated(["tic", "date"]).any():
+        raise ValueError(f"Duplicate {consumer} symbol/session")
+    raw[columns] = raw[columns].apply(pd.to_numeric, errors="raise")
+    if (
+        not np.isfinite(raw[columns]).all().all()
+        or (raw[["open", "high", "low", "close"]] <= 0).any().any()
+        or (raw["volume"] < 0).any()
+        or (raw["high"] < raw[["open", "close"]].max(axis=1)).any()
+        or (raw["low"] > raw[["open", "close"]].min(axis=1)).any()
+    ):
+        raise ValueError(f"Invalid {consumer} OHLCV")
+    if not raw.groupby("date")["tic"].nunique().eq(raw["tic"].nunique()).all():
+        raise ValueError(f"Blocked by data: {consumer} requires aligned sessions")
+    return raw.sort_values(["date", "tic"]).reset_index(drop=True)
+
+
 def load(job: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """The traded universe and the wider market, both aligned to days every ticker traded."""
+    """The traded universe and wider market, each with validated aligned sessions."""
     frames = []
     for name in ("data", "market"):
-        frame = pd.read_csv(job["files"][name])
-        counts = frame.groupby("date")["tic"].transform("nunique")
-        frames.append(frame[counts == frame["tic"].nunique()].reset_index(drop=True))
+        frame = validated_candles(pd.read_csv(job["files"][name]), f"FinRL {name}")
+        frame["date"] = frame["date"].dt.strftime("%Y-%m-%d")
+        frames.append(frame)
     return frames[0], frames[1]
 
 
+def technical_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+    """Use FinRL indicators, not its full-window forward/backward fill or universe filtering."""
+    from finrl.config import INDICATORS
+    from finrl.meta.preprocessor.preprocessors import FeatureEngineer
+
+    return FeatureEngineer(tech_indicator_list=INDICATORS).add_technical_indicator(frame)
+
+
 def prepare(job: dict) -> pd.DataFrame:
-    """FinRL's own FeatureEngineer: technical indicators plus a turbulence index from the market."""
+    """FinRL indicators and observed market turbulence, with warm-up sessions excluded."""
     from finrl.config import INDICATORS
     from finrl.meta.preprocessor.preprocessors import FeatureEngineer
 
     data, market = load(job)
-    engineer = FeatureEngineer(
-        use_technical_indicator=True,
-        tech_indicator_list=INDICATORS,
-        use_vix=False,
-        use_turbulence=False,
-        user_defined_feature=False,
-    )
-    processed = engineer.preprocess_data(data)
-    turbulence = engineer.calculate_turbulence(market)
+    processed = technical_indicators(data)
+    market_dates = market["date"].drop_duplicates()
+    if len(market_dates) <= 252:
+        raise ValueError("Blocked by data: FinRL turbulence requires more than 252 market sessions")
+    turbulence = FeatureEngineer().calculate_turbulence(market)
+    # The vendor returns zero sentinels for its first 252 sessions, not measured turbulence.
+    turbulence = turbulence[turbulence["date"] >= market_dates.iloc[252]]
     processed = processed.merge(turbulence, on="date", how="left")
-    processed["turbulence"] = processed["turbulence"].fillna(0.0)
-    processed = processed.dropna().sort_values(["date", "tic"]).reset_index(drop=True)
+    values = processed[[*INDICATORS, "turbulence"]]
+    valid = np.isfinite(values).all(axis=1).groupby(processed["date"]).all()
+    if not valid.any():
+        raise ValueError("Blocked by data: FinRL has no complete feature sessions after warm-up")
+    first = valid[valid].index[0]
+    if not valid.loc[first:].all():
+        raise ValueError("Blocked by data: FinRL has missing or invalid features after warm-up")
+    processed = processed[processed["date"] >= first].reset_index(drop=True)
     processed.index = processed["date"].factorize()[0]
     return processed
 
@@ -510,29 +547,15 @@ MOOD_COLUMNS = ("sentiment", "news_risk")
 
 
 def prepare_agents(job: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """The features and daily returns of the traded assets, with FinRL's own indicators.
-
-    The headline columns skip FeatureEngineer, which fills gaps backwards as well as forwards
-    and would put a later day's mood into an earlier one; they rejoin it by date and fund.
-    """
-    from finrl.config import INDICATORS
-    from finrl.meta.preprocessor.preprocessors import FeatureEngineer
+    """Causal FinRL indicators: preserve raw candles and never fill future values backwards."""
     from weights_env import asset_features
 
-    engineer = FeatureEngineer(
-        use_technical_indicator=True,
-        tech_indicator_list=INDICATORS,
-        use_vix=False,
-        use_turbulence=False,
-        user_defined_feature=False,
-    )
-    raw = pd.read_csv(job["files"]["data"])
+    raw = validated_candles(pd.read_csv(job["files"]["data"]), "FinRL agents")
+    raw["date"] = raw["date"].dt.strftime("%Y-%m-%d")
     mood = [column for column in MOOD_COLUMNS if column in raw.columns]
-    processed = engineer.preprocess_data(raw.drop(columns=mood))
+    processed = technical_indicators(raw.drop(columns=mood))
     if mood:
-        keys = raw[["date", "tic", *mood]].assign(date=raw["date"].astype(str))
-        processed = processed.assign(date=processed["date"].astype(str))
-        processed = processed.merge(keys, on=["date", "tic"], how="left")
+        processed = processed.merge(raw[["date", "tic", *mood]], on=["date", "tic"], how="left")
     return asset_features(processed)
 
 
@@ -608,6 +631,25 @@ def task_ai_walk_forward(job: dict) -> dict:
     }
 
 
+def kronos_panel(raw: pd.DataFrame, params: dict) -> tuple:
+    """Require a synchronized, complete candle panel and enough past context."""
+    raw = validated_candles(raw, "Kronos")
+    bars = {
+        tic: frame.sort_values("date").reset_index(drop=True) for tic, frame in raw.groupby("tic")
+    }
+    dates = next(iter(bars.values()))["date"]
+    if not all(frame["date"].equals(dates) for frame in bars.values()):
+        raise ValueError("Blocked by data: Kronos requires aligned sessions")
+    context, seen, samples = params["context"], params["seen_days"], params["samples"]
+    if not 1 <= context <= 512 or seen < 2 or samples < 1:
+        raise ValueError("Invalid Kronos context, comparison period or sample count")
+    first = int(dates.searchsorted(pd.Timestamp(params["since"])))
+    begin = first - seen - 1
+    if first >= len(dates) or begin < context - 1:
+        raise ValueError("Blocked by data: insufficient Kronos history or evaluation sessions")
+    return bars, dates, first, begin
+
+
 def task_kronos_walk_forward(job: dict) -> dict:
     """Kronos forecasting each next day's candle from its last `context` days, traded unseen.
 
@@ -615,30 +657,36 @@ def task_kronos_walk_forward(job: dict) -> dict:
     stays in cash. The days from `since` on come after the model's published training, so they are
     the unseen ones; the `seen_days` before them are the nearest thing it has to in-sample.
     """
+    from fetch_kronos import verified_snapshot
     from weights_env import SCALE, WeightsEnv
 
     params = job["params"]
-    sys.path.insert(0, str(Path(params["model_dir"]) / "code"))
-    import torch
-    from model import Kronos, KronosPredictor, KronosTokenizer
-
-    folder = Path(params["model_dir"])
-    predictor = KronosPredictor(
-        Kronos.from_pretrained(folder / "small"),
-        KronosTokenizer.from_pretrained(folder / "tokenizer"),
-        device="cpu",
-        max_context=512,
-    )
-    raw = pd.read_csv(job["files"]["data"]).sort_values(["tic", "date"])
-    bars = {tic: frame.reset_index(drop=True) for tic, frame in raw.groupby("tic")}
+    raw = pd.read_csv(job["files"]["data"], dtype={"tic": str})
+    bars, dates, first, begin = kronos_panel(raw, params)
     tics = sorted(bars)
-    dates = pd.to_datetime(bars[tics[0]]["date"])
-    returns = np.column_stack([bars[tic]["close"].pct_change().to_numpy() for tic in tics])
-    first = int(dates.searchsorted(pd.Timestamp(params["since"])))
-    begin, context = first - params["seen_days"] - 1, params["context"]
+    context = params["context"]
     columns = ["open", "high", "low", "close", "volume"]
+    returns = np.column_stack([bars[tic]["close"].pct_change().to_numpy() for tic in tics])
+    # The first return has no predecessor and cannot be traded. All scored returns are finite.
+    returns[0] = 0
+    with tempfile.TemporaryDirectory(prefix="kronos-verified-") as temporary:
+        folder = Path(temporary)
+        verified_snapshot(Path(params["model_dir"]), folder)
+        sys.path.insert(0, str(folder / "code"))
+        try:
+            import torch
+            from model import Kronos, KronosPredictor, KronosTokenizer
+
+            predictor = KronosPredictor(
+                Kronos.from_pretrained(folder / "small"),
+                KronosTokenizer.from_pretrained(folder / "tokenizer"),
+                device="cpu",
+                max_context=512,
+            )
+        finally:
+            sys.path.remove(str(folder / "code"))
     torch.manual_seed(params["seed"])
-    env = WeightsEnv(np.zeros((len(dates), 1)), np.nan_to_num(returns), params["cost"])
+    env = WeightsEnv(np.zeros((len(dates), 1)), returns, params["cost"])
     env.reset()
     env.day = begin
     nets = []

@@ -2,9 +2,17 @@ from datetime import date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, Field, StringConstraints, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    StringConstraints,
+    computed_field,
+    model_validator,
+)
 
 from app.core.compliance import KillState
+from app.core.settings_revision import revision
 from app.core.sleeve import Criterion
 from app.features.systematic.nav import Book
 from app.quant.performance import Check, Metrics, Sensitivity
@@ -240,6 +248,11 @@ class AutomationStatus(BaseModel):
     books: dict[str, Book]
     kill_state: KillState = "normal"
     runs: list[RunRecord]
+
+    @computed_field
+    @property
+    def config_revision(self) -> str:
+        return revision(self.config)
 
 
 class StrategyOverview(BaseModel):

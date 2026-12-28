@@ -4,6 +4,7 @@ import json
 import logging
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
+from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
@@ -114,23 +115,36 @@ def evaluate() -> dict[str, bool]:
     return {group.name: group.verdict.eligible for group in outcome.groups}
 
 
-def verify_panel_manifest(path: Path, config: challengers.Config, *, required: bool) -> None:
+def read_csv_snapshot(data: bytes) -> pd.DataFrame:
+    # IDs are opaque: preserve leading zeros and literal "NA"; numeric missing values
+    # still use pandas' standard NA handling.
+    return pd.read_csv(
+        BytesIO(data),
+        converters=dict.fromkeys(("security_id", "symbol", "tic", "fill_id", "event_id"), str),
+    )
+
+
+def verify_panel_manifest(path: Path, config: challengers.Config, *, required: bool) -> bytes:
+    data = path.read_bytes()
     manifest_path = path.with_suffix(".json")
     if config.task() != "challenger_panel":
-        return
+        return data
     if not manifest_path.is_file():
         if required:
             raise ValueError("Blocked by data: generated research panel manifest is required")
-        return
+        return data
     manifest = json.loads(manifest_path.read_text())
     if (
-        manifest.get("schema_version") != 1
+        manifest.get("schema_version") != research_panel.PANEL_SCHEMA_VERSION
+        or manifest.get("session_calendar") != research_panel.SESSION_CALENDAR
+        or not manifest.get("session_calendar_version")
         or manifest.get("trading_eligible") is not False
-        or manifest.get("panel_sha256") != hashlib.sha256(path.read_bytes()).hexdigest()
+        or manifest.get("panel_sha256") != hashlib.sha256(data).hexdigest()
         or manifest.get("horizon_sessions") != config.horizon
         or manifest.get("provenance") != config.provenance
     ):
         raise ValueError("Research panel manifest mismatch")
+    return data
 
 
 def evaluate_benchmark(args: argparse.Namespace) -> Path:
@@ -143,10 +157,10 @@ def evaluate_benchmark(args: argparse.Namespace) -> Path:
         embargo_days=args.embargo_days,
         horizon=args.horizon,
     )
-    verify_panel_manifest(args.input, config, required=True)
+    data = verify_panel_manifest(args.input, config, required=True)
     backend = get_settings().state_backend
     log_store = audit.audit_log(backend, db_engine() if backend == "postgres" else None)
-    outcomes = challengers.benchmark_panel(config, pd.read_csv(args.input), log_store)
+    outcomes = challengers.benchmark_panel(config, read_csv_snapshot(data), log_store)
     results: Path = args.results
     results.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -155,7 +169,7 @@ def evaluate_benchmark(args: argparse.Namespace) -> Path:
         json.dumps(
             {
                 "trading_eligible": False,
-                "panel_sha256": hashlib.sha256(args.input.read_bytes()).hexdigest(),
+                "panel_sha256": hashlib.sha256(data).hexdigest(),
                 "config": config.model_dump(mode="json", exclude={"model"}),
                 "outcomes": {
                     name: result.model_dump(mode="json") for name, result in outcomes.items()
@@ -173,8 +187,8 @@ def evaluate_challenger(args: argparse.Namespace) -> Path:
     )
     backend = get_settings().state_backend
     log_store = audit.audit_log(backend, db_engine() if backend == "postgres" else None)
-    verify_panel_manifest(args.input, config, required=False)
-    outcome = challengers.evaluate(config, pd.read_csv(args.input), log_store)
+    data = verify_panel_manifest(args.input, config, required=False)
+    outcome = challengers.evaluate(config, read_csv_snapshot(data), log_store)
     if outcome.status != "ok":
         raise RuntimeError(outcome.error or "AI challenger evaluation failed")
     results: Path = args.results
@@ -186,8 +200,9 @@ def evaluate_challenger(args: argparse.Namespace) -> Path:
 
 
 def calibrate_execution(args: argparse.Namespace) -> Path:
+    data = args.input.read_bytes()
     report = execution_calibration.calibrate(
-        pd.read_csv(args.input),
+        read_csv_snapshot(data),
         cutoff=args.cutoff,
         as_of=args.as_of,
         provenance=args.provenance,
@@ -196,15 +211,19 @@ def calibrate_execution(args: argparse.Namespace) -> Path:
     results.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     path = results / f"execution-calibration-{stamp}.json"
+    report["source_file_sha256"] = hashlib.sha256(data).hexdigest()
     path.write_text(json.dumps(report, indent=2))
     return path
 
 
 def export_quality(args: argparse.Namespace) -> Path:
     # SELECT only. The user-supplied crosswalk is required, never inferred from today's lists.
+    mapping = args.mapping.read_bytes()
     with db_engine().connect() as connection:
         frame = research_export.export_quality(
-            connection, pd.read_csv(args.mapping, dtype=str), availability=args.availability
+            connection,
+            pd.read_csv(BytesIO(mapping), dtype=str, keep_default_na=False),
+            availability=args.availability,
         )
     results: Path = args.results
     results.mkdir(parents=True, exist_ok=True)
@@ -217,7 +236,7 @@ def export_quality(args: argparse.Namespace) -> Path:
                 "source": "platform.research_data:sec_edgar:quality_snapshot",
                 "availability": args.availability,
                 "provenance": args.provenance,
-                "mapping_sha256": hashlib.sha256(args.mapping.read_bytes()).hexdigest(),
+                "mapping_sha256": hashlib.sha256(mapping).hexdigest(),
                 "output_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "rows": len(frame),
                 "trading_eligible": False,
@@ -229,17 +248,21 @@ def export_quality(args: argparse.Namespace) -> Path:
 
 
 def materialize_panel(args: argparse.Namespace) -> Path:
+    inputs = {
+        "bars": args.bars.read_bytes(),
+        "membership": args.membership.read_bytes(),
+    }
+    if args.fundamentals:
+        inputs["fundamentals"] = args.fundamentals.read_bytes()
     panel = research_panel.build_panel(
-        pd.read_csv(args.bars, dtype={"security_id": str}),
-        pd.read_csv(args.membership, dtype={"security_id": str}),
+        read_csv_snapshot(inputs["bars"]),
+        read_csv_snapshot(inputs["membership"]),
         benchmark=args.benchmark,
         horizon=args.horizon,
         provenance=args.provenance,
         regime_features=args.regime_features,
         fundamentals=(
-            pd.read_csv(args.fundamentals, dtype={"security_id": str})
-            if args.fundamentals
-            else None
+            read_csv_snapshot(inputs["fundamentals"]) if "fundamentals" in inputs else None
         ),
     )
     results: Path = args.results
@@ -247,7 +270,13 @@ def materialize_panel(args: argparse.Namespace) -> Path:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     path = results / f"panel-{stamp}.csv"
     panel.frame.to_csv(path, index=False)
-    path.with_suffix(".json").write_text(json.dumps(panel.manifest, indent=2))
+    manifest = {
+        **panel.manifest,
+        "source_file_sha256": {
+            name: hashlib.sha256(data).hexdigest() for name, data in inputs.items()
+        },
+    }
+    path.with_suffix(".json").write_text(json.dumps(manifest, indent=2))
     return path
 
 
@@ -278,11 +307,10 @@ def sentiment_uncertainty() -> dict[str, float | int | None]:
 def main(argv: Sequence[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     truststore.inject_into_ssl()
-    STRATEGIES.refresh()
     parser = argparse.ArgumentParser(prog="python -m app.jobs")
     commands = parser.add_subparsers(dest="command", required=True)
     one = commands.add_parser("backtest", help="Backtest one strategy into the results volume")
-    one.add_argument("strategy", choices=sorted(STRATEGIES))
+    one.add_argument("strategy", help="Strategy ID from the persisted catalogue")
     one.add_argument("--results", type=Path, default=RESULTS)
     commands.add_parser("lifecycle", help="Apply the lifecycle's gates now")
     commands.add_parser("ai-evaluate", help="Judge the agents by the gates (about 80 minutes)")
@@ -343,8 +371,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     if args.command == "backtest":
+        STRATEGIES.refresh()
+        if args.strategy not in STRATEGIES:
+            parser.error(f"Unknown strategy: {args.strategy}")
         logger.info(json.dumps({"result": str(backtest(args.strategy, args.results))}))
     elif args.command == "lifecycle":
+        STRATEGIES.refresh()
         logger.info(json.dumps({"moves": lifecycle()}))
     elif args.command == "ai-evaluate":
         logger.info(json.dumps({"eligible": evaluate()}))

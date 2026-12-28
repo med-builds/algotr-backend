@@ -3,16 +3,29 @@
 import hashlib
 from dataclasses import dataclass
 
+import exchange_calendars as xc
 import numpy as np
 import pandas as pd
 
 from app.quant import regime_engine
+
+PANEL_SCHEMA_VERSION = 2
+SESSION_CALENDAR = "XNYS"
 
 
 @dataclass(frozen=True)
 class Panel:
     frame: pd.DataFrame
     manifest: dict[str, object]
+
+
+def _require(frame: pd.DataFrame, columns: set[str], name: str) -> None:
+    missing = columns - set(frame.columns)
+    if missing or frame.empty:
+        raise ValueError(f"Blocked by data: empty {name} or missing columns {sorted(missing)}")
+    ids = frame["security_id"]
+    if ids.isna().any() or ids.astype(str).str.strip().eq("").any():
+        raise ValueError(f"Missing security_id in {name}")
 
 
 def _timestamps(frame: pd.DataFrame, names: tuple[str, ...]) -> pd.DataFrame:
@@ -48,12 +61,19 @@ def build_panel(
 ) -> Panel:
     """One row per historically eligible security/decision; never drop missing labels.
 
-    The benchmark defines the exchange session calendar. Prices must be comparable
-    point-in-time total-return prices, including corporate actions and delisting outcomes.
+    The benchmark must cover the independent NYSE regular-session calendar without gaps.
+    Prices must be comparable point-in-time total-return prices, including corporate
+    actions and delisting outcomes.
     The caller must supply complete dated eligibility snapshots, not today's constituents.
     """
     if horizon not in (1, 5, 21) or not provenance.strip() or fundamental_ttl_days < 1:
         raise ValueError("Invalid horizon, provenance or feature TTL")
+    _require(
+        bars,
+        {"security_id", "open_at", "close_at", "available_at", "open", "close", "volume"},
+        "bars",
+    )
+    _require(membership, {"security_id", "decision_at", "available_at", "eligible"}, "membership")
     hashes = {"bars": _hash(bars), "membership": _hash(membership)}
     bars = _timestamps(bars, ("open_at", "close_at", "available_at"))
     membership = _timestamps(membership, ("decision_at", "available_at"))
@@ -77,8 +97,22 @@ def build_panel(
     if market.empty:
         raise ValueError("Blocked by data: missing benchmark calendar")
     calendar = pd.DatetimeIndex(market["open_at"])
-    if (market["close_at"].iloc[:-1].to_numpy() >= calendar[1:].to_numpy()).any():
-        raise ValueError("Overlapping benchmark sessions")
+    if len(calendar) < 2:
+        raise ValueError("Blocked by data: incomplete benchmark calendar")
+    # The observed benchmark is not an authoritative session list. A missing bar for
+    # every security would otherwise compress all rolling windows and forward horizons.
+    schedule = xc.get_calendar(
+        SESSION_CALENDAR, start=calendar[0].date(), end=calendar[-1].date()
+    ).schedule
+    if (
+        len(schedule) != len(calendar)
+        or not (pd.DatetimeIndex(schedule["open"]) == calendar).all()
+        or not (pd.DatetimeIndex(schedule["close"]) == pd.DatetimeIndex(market["close_at"])).all()
+    ):
+        raise ValueError(
+            "Blocked by data: benchmark does not match the XNYS regular-session calendar "
+            "(missing/extra session or incorrect open/close)"
+        )
     if not bars["open_at"].isin(calendar).all():
         raise ValueError("Bars outside benchmark calendar")
     closes = market.set_index("open_at")["close_at"]
@@ -92,6 +126,7 @@ def build_panel(
     fundamental_groups = {}
     feature_names: list[str] = []
     if fundamentals is not None:
+        _require(fundamentals, {"security_id", "available_at"}, "fundamentals")
         hashes["fundamentals"] = _hash(fundamentals)
         fundamentals = _timestamps(fundamentals, ("available_at",))
         _unique(fundamentals, ["security_id", "available_at"])
@@ -224,7 +259,9 @@ def build_panel(
     return Panel(
         frame=frame,
         manifest={
-            "schema_version": 1,
+            "schema_version": PANEL_SCHEMA_VERSION,
+            "session_calendar": SESSION_CALENDAR,
+            "session_calendar_version": xc.__version__,
             "provenance": provenance,
             "benchmark": benchmark,
             "horizon_sessions": horizon,

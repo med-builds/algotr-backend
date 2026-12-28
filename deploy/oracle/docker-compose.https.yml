@@ -1,0 +1,10 @@
+# Optional third compose file: only use with a DNS name resolving to the VM.
+# Caddy automatically obtains TLS certificates and redirects port 80 to HTTPS.
+services:
+  caddy:
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      CADDY_SITE: "https://${CADDY_HOST:?set public DNS hostname}"

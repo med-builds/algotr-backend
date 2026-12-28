@@ -29,6 +29,8 @@ def calibrate(
         raise ValueError("Invalid calibration sample sizes or provenance")
     frame = _timestamps(raw, ("decision_at", "filled_at", "available_at"))
     _unique(frame, ["fill_id"])
+    if frame["fill_id"].astype(str).str.strip().eq("").any():
+        raise ValueError("Missing fill_id")
     if (
         not frame["asset_class"].isin(["stock", "crypto"]).all()
         or not frame["side"].isin(["buy", "sell"]).all()

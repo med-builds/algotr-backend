@@ -11,6 +11,7 @@ from app.core import audit, sidecar
 from app.core.breakers import GLOBAL
 from app.core.broker import CryptoData, StockData
 from app.core.database import transaction
+from app.core.settings_revision import CONDITIONAL_RESPONSES, require_revision
 from app.core.tables import research_data
 from app.features.breakers import router as switches
 from app.features.scanner.store import BarStore
@@ -154,10 +155,16 @@ def read_readiness(automation: Scheduler, request: Request) -> readiness.Readine
         extra.append(
             readiness.check(
                 "Cash and long-only account",
-                "blocked" if violation or not account.paper else "clear",
+                "blocked"
+                if violation or not account.paper
+                else "clear"
+                if account.paper_verified
+                else "unknown",
                 "Negative cash, short position or non-paper account"
                 if violation or not account.paper
-                else "Reported cash nonnegative; no short position",
+                else "Reported cash nonnegative; no short position; paper identity verified"
+                if account.paper_verified
+                else "Paper account identity not verified by broker response",
             )
         )
     except Exception:
@@ -248,14 +255,18 @@ def spec_named(name: str) -> StrategySpec:
     return found
 
 
-@router.put("/automation")
-def update_automation(config: AutomationConfig, automation: Scheduler) -> AutomationStatus:
+@router.put("/automation", responses=CONDITIONAL_RESPONSES)
+def update_automation(
+    config: AutomationConfig,
+    automation: Scheduler,
+    expected: Annotated[str, Depends(require_revision)],
+) -> AutomationStatus:
     """Save the settings; turning automation on triggers a first run straight away."""
     unknown = sorted({*config.strategies, *config.paused} - set(STRATEGIES))
     if unknown:
         raise HTTPException(status_code=422, detail=f"No strategy named {', '.join(unknown)}")
     try:
-        return automation.configure(config)
+        return automation.configure(config, expected)
     except LiveAccountError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

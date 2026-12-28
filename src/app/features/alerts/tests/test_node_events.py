@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.features.alerts.node_events import NodeEventAlerts, classify
@@ -72,8 +73,15 @@ def test_a_critical_alert_pages_through_pagerduty(tmp_path: Path) -> None:
     from app.features.alerts.service import AlertCenter, Mail
 
     events = Events()
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected HTTP request: {request.method}")
+
     center = AlertCenter(
-        Mail(), path=tmp_path / "settings.json", log_path=tmp_path / "alerts.jsonl"
+        Mail(),
+        path=tmp_path / "settings.json",
+        log_path=tmp_path / "alerts.jsonl",
+        client=httpx.Client(transport=httpx.MockTransport(unexpected), trust_env=False),
     )
     center.pager = pager("routing-key", events)
     paged = center.raise_alert("connection", "Alpaca down")
