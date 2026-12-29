@@ -43,7 +43,7 @@ def database_checks(
     active = [item.name for item in breakers.read(connection).values() if item.state != "closed"]
     paused = breakers.paused(connection)
     current = health.read(connection, now)
-    unhealthy = [name for name, item in current.items() if item.failure_type != "none"]
+    unhealthy = [(name, item) for name, item in current.items() if item.failure_type != "none"]
     deployed = [
         item for item in registry.listed(connection) if item.deployment_stage == "production"
     ]
@@ -73,7 +73,7 @@ def database_checks(
             else "clear"
             if current
             else "unknown",
-            ", ".join(unhealthy)
+            "; ".join(f"{name}: {item.failure_type} — {item.reason}" for name, item in unhealthy)
             or ("Recent monitored subjects measured" if current else "No fresh drift observations"),
         ),
         check(

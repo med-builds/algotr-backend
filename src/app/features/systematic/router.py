@@ -189,16 +189,70 @@ def read_readiness(automation: Scheduler, request: Request) -> readiness.Readine
         )
     else:
         try:
-            admitted = desk.ensemble_eligible()
-            extra.append(
-                readiness.check(
-                    "AI ensemble gate",
-                    "clear" if admitted else "degraded",
-                    "Forward registry and ensemble lab gates passed"
-                    if admitted
-                    else "Forward registry or ensemble lab evidence missing or failed",
+            evaluation = agent_lab.latest(automation.audit)
+            group = (
+                None
+                if evaluation is None
+                else next(
+                    (item for item in evaluation.groups if item.name == agents.ENSEMBLE_GROUP),
+                    None,
                 )
             )
+            if group is None:
+                extra.append(
+                    readiness.check(
+                        "AI ensemble gate",
+                        "unknown",
+                        "No completed regime-ensemble walk-forward evaluation is recorded. "
+                        "Run the AI evaluation before considering admission.",
+                    )
+                )
+                continue_ai_check = False
+            else:
+                failed_gates = [gate for gate in group.verdict.gates if not gate.passed]
+                if failed_gates:
+                    detail = "; ".join(f"{gate.name}: {gate.detail}" for gate in failed_gates)
+                    extra.append(
+                        readiness.check(
+                            "AI ensemble gate",
+                            "degraded",
+                            f"Walk-forward evidence failed {len(failed_gates)} gate(s): {detail}",
+                        )
+                    )
+                    continue_ai_check = False
+                else:
+                    continue_ai_check = True
+
+            if continue_ai_check and desk.registry is not None:
+                unverified = []
+                for algorithm in agents.ALGORITHMS:
+                    model = desk.state.models.get(algorithm)
+                    if model is None or not desk.registry.eligible(
+                        algorithm, model.version, agents.feature_version()
+                    ):
+                        unverified.append(algorithm)
+                if unverified:
+                    extra.append(
+                        readiness.check(
+                            "AI ensemble gate",
+                            "unknown",
+                            "Verified production forward evidence or artifact integrity is "
+                            "missing for: " + ", ".join(unverified),
+                        )
+                    )
+                    continue_ai_check = False
+
+            if continue_ai_check:
+                admitted = desk.ensemble_eligible()
+                extra.append(
+                    readiness.check(
+                        "AI ensemble gate",
+                        "clear" if admitted else "degraded",
+                        "Forward registry and ensemble lab gates passed"
+                        if admitted
+                        else "The latest ensemble evaluation is not eligible for admission.",
+                    )
+                )
         except Exception:
             extra.append(
                 readiness.check("AI ensemble gate", "unknown", "Eligibility evidence unavailable")
