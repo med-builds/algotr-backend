@@ -15,6 +15,7 @@ from nautilus_trader.model import (
     OrderSide,
     OrderStatus,
     PositionSide,
+    Price,
     TraderId,
     VenueOrderId,
 )
@@ -311,4 +312,63 @@ def test_alpacas_bracket_legs_are_mapped_to_the_nautilus_exit_orders(
         ]
     )
     client._remember_legs(placed, found)
-    assert client._legs == {TAKE_LEG: ClientOrderId("TP-1"), STOP_LEG: ClientOrderId("SL-1")}
+    assert client._venue_clients == {
+        TAKE_LEG: ClientOrderId("TP-1"),
+        STOP_LEG: ClientOrderId("SL-1"),
+    }
+
+
+def test_early_venue_ack_is_not_lost_before_submitted_reaches_cache(
+    client: AlpacaExecutionClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(client._provider.load_async(BTC))
+    cached = SimpleNamespace(status=OrderStatus.INITIALIZED, venue_order_id=None)
+    client.cache.order.return_value = cached  # type: ignore[attr-defined]
+    accepted = MagicMock()
+    monkeypatch.setattr(client, "generate_order_accepted", accepted)
+
+    update = support.trade_update("new")
+    client._process_update(update)
+    accepted.assert_called_once()
+    assert accepted.call_args.args[0] is cached
+    assert accepted.call_args.args[1] == VenueOrderId(str(update.order.id))
+
+    cached.status = OrderStatus.ACCEPTED
+    client._process_update(support.trade_update("accepted"))
+    accepted.assert_called_once()
+
+
+def test_stop_order_replacement_preserves_the_requested_trigger_price(
+    client: AlpacaExecutionClient, trading: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(client._provider.load_async(BTC))
+    cached = SimpleNamespace(
+        status=OrderStatus.PENDING_UPDATE, venue_order_id=VenueOrderId(str(support.ORDER_ID))
+    )
+    client.cache.order.return_value = cached  # type: ignore[attr-defined]
+    desired = Price.from_str("65000.000000000")
+    venue_id = VenueOrderId(str(support.ORDER_ID))
+    run(
+        client._modify_order(
+            command(
+                client_order_id=ClientOrderId("CMD-1"),
+                venue_order_id=venue_id,
+                quantity=None,
+                price=None,
+                trigger_price=desired,
+            )
+        )
+    )
+    assert trading.replace_order_by_id.call_args.args[1].stop_price == 65000
+    updated = MagicMock()
+    monkeypatch.setattr(client, "generate_order_updated", updated)
+    client._process_update(
+        support.trade_update(
+            "replaced",
+            order=support.order(
+                order_type="stop", type="stop", limit_price=None, stop_price="65000"
+            ),
+        )
+    )
+    updated.assert_called_once()
+    assert updated.call_args.args[4] == desired
