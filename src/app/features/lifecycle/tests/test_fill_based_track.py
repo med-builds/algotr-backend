@@ -185,3 +185,34 @@ def test_shadow_gate_never_falls_back_to_backtest_without_forward_fills(
     assert len(found) == 1
     assert found[0].passed is False
     assert "backtest fallback is prohibited" in found[0].detail
+
+
+def test_forward_evidence_uses_utc_days_and_excludes_pre_stage_fills(
+    database: sa.engine.Engine,
+) -> None:
+    closes = _closes()
+    stage_start = datetime(2026, 6, 1, 21, tzinfo=UTC)
+    with database.begin() as conn:
+        conn.execute(sa.text("SET LOCAL TIME ZONE 'Asia/Tokyo'"))
+        local_start = conn.execute(
+            sa.select(sa.literal(stage_start, type_=sa.DateTime(timezone=True)))
+        ).scalar_one()
+        for hour in (20, 22):
+            conn.execute(
+                sa.insert(shadow_orders).values(
+                    time=datetime(2026, 6, 1, hour, tzinfo=UTC),
+                    strategy="utc-shadow",
+                    version_id="v1",
+                    symbol="SPUS",
+                    side="buy",
+                    qty=Decimal("100"),
+                    price=Decimal("100"),
+                    source="arbiter",
+                )
+            )
+        track = Lifecycle.fill_based_track(
+            conn, "utc-shadow", "shadow", local_start, closes, 252, initial_capital=10_000.0
+        )
+    assert track is not None
+    assert len(track.returns) == 4
+    assert track.returns.iloc[0] == pytest.approx(0.02)

@@ -429,7 +429,7 @@ class Lifecycle:
         connection: Connection,
         name: str,
         stage: Stage,
-        since: date,
+        since: date | datetime,
         closes: pd.DataFrame,
         periods_per_year: int,
         *,
@@ -438,7 +438,12 @@ class Lifecycle:
         """Reconstruct daily mark-to-market NAV returns from persisted shadow or canary fills."""
         if stage not in ("shadow", "canary") or closes.empty:
             return None
-        since_dt = datetime(since.year, since.month, since.day, tzinfo=UTC)
+        since_dt = (
+            since.astimezone(UTC)
+            if isinstance(since, datetime)
+            else datetime(since.year, since.month, since.day, tzinfo=UTC)
+        )
+        since_day = since_dt.date()
         ordered_fills: list[tuple[date, str, str, float, float, float]] = []
 
         if stage == "shadow":
@@ -456,7 +461,7 @@ class Lifecycle:
             for row in rows:
                 ordered_fills.append(
                     (
-                        row.time.date(),
+                        row.time.astimezone(UTC).date(),
                         str(row.symbol).upper(),
                         str(row.side).lower(),
                         float(row.qty),
@@ -482,7 +487,7 @@ class Lifecycle:
                 symbol = str(row.instrument_id).split(".")[0].upper()
                 ordered_fills.append(
                     (
-                        row.time.date(),
+                        row.time.astimezone(UTC).date(),
                         symbol,
                         str(row.side).lower(),
                         float(row.quantity),
@@ -497,7 +502,7 @@ class Lifecycle:
         ordered_fills.sort(key=lambda item: item[0])
         upper_closes = closes.copy()
         upper_closes.columns = pd.Index([str(c).upper() for c in upper_closes.columns])
-        span = upper_closes.loc[upper_closes.index.date >= since].sort_index()
+        span = upper_closes.loc[upper_closes.index.date >= since_day].sort_index()
         if len(span) < 3:
             return None
 
@@ -547,7 +552,7 @@ class Lifecycle:
         closes: pd.DataFrame | None = None,
         opens: pd.DataFrame | None = None,
     ) -> list[Gate]:
-        since = row.stage_since.date()
+        since = row.stage_since.astimezone(UTC).date()
         if row.stage == "research":
             # Use the same five acceptance checks and the same persistent trial search as
             # manual/automatic research selection. Lifecycle promotion is not a second policy.
@@ -585,7 +590,7 @@ class Lifecycle:
         # historical backtests are useful diagnostics, but cannot substitute for execution evidence.
         filled = (
             self.fill_based_track(
-                connection, spec.name, row.stage, since, closes, full.periods_per_year
+                connection, spec.name, row.stage, row.stage_since, closes, full.periods_per_year
             )
             if closes is not None
             else None

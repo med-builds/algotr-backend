@@ -96,7 +96,7 @@ class AlpacaExecutionClient(ExecutionClient):
         self._provider = instrument_provider
         self._trading = trading
         self._log = Logger(type(self).__name__)
-        self._legs: dict[str, ClientOrderId] = {}
+        self._venue_clients: dict[str, ClientOrderId] = {}
         self._updates: StreamThread | None = None
 
     async def _connect(self) -> None:
@@ -144,8 +144,14 @@ class AlpacaExecutionClient(ExecutionClient):
     def _process_update(self, update: TradeUpdate) -> None:
         """Translate an Alpaca trade update into the matching Nautilus order event."""
         alpaca_order = update.order
-        leg = self._legs.get(str(alpaca_order.id))
-        order = self.cache.order(leg or ClientOrderId(alpaca_order.client_order_id))
+        client_id = self._venue_clients.get(str(alpaca_order.id))
+        if client_id is None and alpaca_order.replaces is not None:
+            # Alpaca can assign both a fresh venue ID and a fresh client ID on replacement.
+            previous = str(alpaca_order.replaces)
+            client_id = self._venue_clients.get(previous) or self.cache.client_order_id(
+                VenueOrderId(previous)
+            )
+        order = self.cache.order(client_id or ClientOrderId(alpaca_order.client_order_id))
         instrument = self._provider.find_instrument(instrument_id_of(alpaca_order.symbol or ""))
         if order is None or instrument is None:
             return
@@ -155,9 +161,42 @@ class AlpacaExecutionClient(ExecutionClient):
             return
         venue_order_id = VenueOrderId(str(alpaca_order.id))
         ts_event = dt_to_unix_nanos(update.timestamp)
+        # An acknowledgement or execution for the successor is the confirmation, not the
+        # old order's replaced notification or the REST request returning successfully.
+        current_id = order.venue_order_id
+        successor = alpaca_order.replaces is not None and current_id == VenueOrderId(
+            str(alpaca_order.replaces)
+        )
+        if (
+            current_id is not None
+            and current_id != venue_order_id
+            and not successor
+            and event not in (TradeEvent.FILL, TradeEvent.PARTIAL_FILL, TradeEvent.REPLACED)
+        ):
+            # Late status events for superseded venue orders cannot change the active order.
+            return
+        if successor:
+            self._venue_clients[str(alpaca_order.id)] = order.client_order_id
+            if event == TradeEvent.REJECTED:
+                if not order.is_closed:
+                    self._reject_modify(
+                        order, order.venue_order_id, "Replacement rejected by Alpaca"
+                    )
+                return
+            if event in (
+                TradeEvent.NEW,
+                TradeEvent.ACCEPTED,
+                TradeEvent.FILL,
+                TradeEvent.PARTIAL_FILL,
+            ):
+                self._process_replacement(alpaca_order, order, instrument, venue_order_id, ts_event)
+                if event in (TradeEvent.NEW, TradeEvent.ACCEPTED):
+                    return
         match event:
             case TradeEvent.NEW | TradeEvent.ACCEPTED:
-                if order.status == OrderStatus.SUBMITTED:
+                # A venue acknowledgement can reach this loop before the engine applies
+                # the already-enqueued OrderSubmitted event to its cache.
+                if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
                     self.generate_order_accepted(order, venue_order_id, ts_event)
             case TradeEvent.FILL | TradeEvent.PARTIAL_FILL:
                 self._process_fill(update, order, instrument, venue_order_id, ts_event)
@@ -168,17 +207,34 @@ class AlpacaExecutionClient(ExecutionClient):
             case TradeEvent.REJECTED:
                 self.generate_order_rejected(order, "Rejected by Alpaca", ts_event, False)
             case TradeEvent.REPLACED:
-                self.generate_order_updated(
-                    order,
-                    venue_order_id,
-                    instrument.make_qty(float(alpaca_order.qty or 0)),
-                    instrument.make_price(float(alpaca_order.limit_price))
-                    if alpaca_order.limit_price
-                    else None,
-                    None,
-                    None,
-                    ts_event,
-                )
+                if alpaca_order.replaced_by is not None:
+                    self._venue_clients[str(alpaca_order.replaced_by)] = order.client_order_id
+                else:
+                    self._process_replacement(
+                        alpaca_order, order, instrument, venue_order_id, ts_event
+                    )
+
+    def _process_replacement(
+        self,
+        alpaca_order: Order,
+        order: Any,
+        instrument: AlpacaInstrument,
+        venue_order_id: VenueOrderId,
+        ts_event: int,
+    ) -> None:
+        self.generate_order_updated(
+            order,
+            venue_order_id,
+            instrument.make_qty(float(alpaca_order.qty or 0)),
+            instrument.make_price(float(alpaca_order.limit_price))
+            if alpaca_order.limit_price
+            else None,
+            instrument.make_price(float(alpaca_order.stop_price))
+            if alpaca_order.stop_price
+            else None,
+            None,
+            ts_event,
+        )
 
     def _process_fill(
         self,
@@ -276,7 +332,7 @@ class AlpacaExecutionClient(ExecutionClient):
             kind = leg.order_type or leg.type
             target = found.take_profit if kind == AlpacaOrderType.LIMIT else found.stop_loss
             if target is not None:
-                self._legs[str(leg.id)] = target.client_order_id
+                self._venue_clients[str(leg.id)] = target.client_order_id
 
     async def _resolve_unknown(self, order: Any) -> None:
         """Ask Alpaca whether a submit with an unknown outcome arrived; never resend it.
@@ -350,6 +406,7 @@ class AlpacaExecutionClient(ExecutionClient):
         request = ReplaceOrderRequest(
             qty=command.quantity.as_decimal() if command.quantity else None,
             limit_price=command.price.as_decimal() if command.price else None,
+            stop_price=command.trigger_price.as_decimal() if command.trigger_price else None,
         )
         try:
             await asyncio.to_thread(self._trading.replace_order_by_id, str(venue_order_id), request)
