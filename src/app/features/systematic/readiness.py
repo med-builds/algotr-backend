@@ -9,9 +9,21 @@ from sqlalchemy.engine import Connection
 
 from app.bridge import node_state
 from app.core import breakers, data_quality, registry
-from app.core.tables import compliance, compliance_verdicts, daily_bars, strategies, trading_state
+from app.core.agents import ENSEMBLE
+from app.core.tables import (
+    autopilot,
+    compliance,
+    compliance_verdicts,
+    daily_bars,
+    strategies,
+    strategy_targets,
+    strategy_versions,
+    trading_state,
+)
 from app.features.models import health
-from app.features.systematic.schemas import AutomationStatus
+from app.features.systematic.agents import ALGORITHMS, UNIVERSE
+from app.features.systematic.catalog import STRATEGIES, configured_rules, is_crypto
+from app.features.systematic.schemas import AutomationConfig, AutomationStatus, StrategySpec
 
 CheckState = Literal["clear", "blocked", "degraded", "unknown"]
 
@@ -20,6 +32,7 @@ class ReadinessCheck(BaseModel):
     name: str
     state: CheckState
     detail: str
+    required_for_practice: bool = True
 
 
 class Readiness(BaseModel):
@@ -30,64 +43,48 @@ class Readiness(BaseModel):
     authorization_verified: Literal[False] = False
 
 
-def check(name: str, state: CheckState, detail: str) -> ReadinessCheck:
-    return ReadinessCheck(name=name, state=state, detail=detail)
+def check(name: str, state: CheckState, detail: str, *, required: bool = True) -> ReadinessCheck:
+    return ReadinessCheck(name=name, state=state, detail=detail, required_for_practice=required)
 
 
-def database_checks(
-    connection: Connection, symbols: set[str], now: datetime
-) -> list[ReadinessCheck]:
-    node = node_state.health(connection, now)
-    stopped = breakers.stopped(connection)
-    halted = connection.execute(sa.select(trading_state.c.halted)).scalar_one_or_none()
-    active = [item.name for item in breakers.read(connection).values() if item.state != "closed"]
-    paused = breakers.paused(connection)
-    current = health.read(connection, now)
-    unhealthy = [name for name, item in current.items() if item.failure_type != "none"]
-    deployed = [
-        item for item in registry.listed(connection) if item.deployment_stage == "production"
-    ]
-    stages = list(connection.execute(sa.select(strategies.c.name, strategies.c.stage)))
-    checks = [
-        check(
-            "Trading node",
-            "clear" if node.up and node.mode == "paper" else "blocked",
-            f"{node.state}; environment: {node.mode or 'unknown'}",
-        ),
-        check(
-            "Independent breakers",
-            "blocked" if stopped or halted else "degraded" if active or paused else "clear",
-            stopped
-            or (
-                "Trading state halted"
-                if halted
-                else ", ".join([*active, *paused]) or "No active breaker reported"
-            ),
-        ),
-        check(
-            "Model drift",
-            "blocked"
-            if health.blocked(current)
-            else "degraded"
-            if unhealthy
-            else "clear"
-            if current
-            else "unknown",
-            ", ".join(unhealthy)
-            or ("Recent monitored subjects measured" if current else "No fresh drift observations"),
-        ),
-        check(
-            "Model registry",
-            "unknown" if not deployed else "clear",
-            f"{len(deployed)} registered production model(s); forward eligibility is separate",
-        ),
-        check(
-            "Strategy lifecycle",
-            "clear" if any(row.stage in ("canary", "live") for row in stages) else "unknown",
-            ", ".join(f"{row.name}: {row.stage}" for row in stages) or "No lifecycle records",
-        ),
-    ]
-    missing, flagged, denied, unverified = [], [], [], []
+def drift_check(
+    name: str, current: dict[str, health.StrategyHealth], subjects: set[str], *, required: bool
+) -> ReadinessCheck:
+    observed = {name: item for name, item in current.items() if name in subjects}
+    unhealthy = sorted(name for name, item in observed.items() if item.failure_type != "none")
+    missing = sorted(subjects - observed.keys())
+    problems = []
+    if unhealthy:
+        problems.append(", ".join(unhealthy))
+    if missing:
+        problems.append("No fresh drift observation: " + ", ".join(missing))
+    state: CheckState = (
+        "blocked"
+        if health.blocked(observed)
+        else "degraded"
+        if unhealthy
+        else "unknown"
+        if missing or not observed
+        else "clear"
+    )
+    return check(
+        name,
+        state,
+        "; ".join(problems)
+        or ("Recent monitored subjects measured" if observed else "No active subjects to monitor"),
+        required=required,
+    )
+
+
+def market_data_check(
+    connection: Connection,
+    symbols: set[str],
+    now: datetime,
+    *,
+    required: bool,
+    name: str = "Market data",
+) -> ReadinessCheck:
+    missing, flagged = [], []
     for symbol in sorted(symbols):
         expected = data_quality.last_finished(symbol, now)
         bar = connection.execute(
@@ -104,7 +101,143 @@ def database_checks(
         ):
             missing.append(symbol)
         elif bar.quality_flags or bar.close is None or bar.close <= 0:
-            flagged.append(symbol)
+            names = [
+                label for bit, label in data_quality.REASONS.items() if bar.quality_flags & bit
+            ]
+            if bar.close is None or bar.close <= 0:
+                names.append("invalid close")
+            flagged.append(
+                f"{symbol} ({bar.session}: {', '.join(names) or 'unrecognized quality flag'})"
+            )
+    return check(
+        name,
+        "blocked" if flagged else "unknown" if missing or not symbols else "clear",
+        "; ".join(
+            filter(
+                None,
+                [
+                    "Missing/stale: " + ", ".join(missing) if missing else "",
+                    "Flagged: " + ", ".join(flagged) if flagged else "",
+                ],
+            )
+        )
+        or ("Recent completed daily bars present" if symbols else "No execution or held symbols"),
+        required=required,
+    )
+
+
+def database_checks(
+    connection: Connection,
+    symbols: set[str],
+    now: datetime,
+    config: AutomationConfig,
+    *,
+    ensemble_active: bool = False,
+    ensemble_check: ReadinessCheck | None = None,
+) -> list[ReadinessCheck]:
+    # Use the same rule selection and promoted version the native execution node uses.
+    candidates = set(configured_rules(config))
+    stages = list(
+        connection.execute(
+            sa.select(strategies.c.name, strategies.c.stage, strategy_versions.c.params).join(
+                strategy_versions, strategies.c.version_id == strategy_versions.c.id
+            )
+        )
+    )
+    selected = [row for row in stages if row.name in candidates]
+    rules = {
+        row.name: StrategySpec.model_validate(row.params)
+        for row in selected
+        if row.stage in ("canary", "live")
+    }
+    rules = {name: spec for name, spec in rules.items() if config.crypto or not is_crypto(spec)}
+    # Account holdings and existing API-sourced targets remain in scope even when
+    # their former rule is no longer selected; they can require protective exits.
+    symbols = symbols | {symbol for spec in rules.values() for symbol in spec.universe}
+    targets = list(
+        connection.execute(
+            sa.select(strategy_targets.c.strategy, strategy_targets.c.weights).where(
+                strategy_targets.c.source == "api"
+            )
+        )
+    )
+    for target in targets:
+        symbols.update(target.weights)
+    ensemble_active = ensemble_active or any(target.strategy == ENSEMBLE for target in targets)
+    if ensemble_active:
+        symbols.update(UNIVERSE)
+    subjects = set(rules) | (set(ALGORITHMS) if ensemble_active else set())
+    node = node_state.health(connection, now)
+    published = connection.execute(sa.select(autopilot.c.rule_names)).scalar_one_or_none()
+    scope_published = published is not None and set(published) == candidates
+    stopped = breakers.stopped(connection)
+    halted = connection.execute(sa.select(trading_state.c.halted)).scalar_one_or_none()
+    active = [item.name for item in breakers.read(connection).values() if item.state != "closed"]
+    paused = breakers.paused(connection)
+    current = health.read(connection, now)
+    subjects.update(target.strategy for target in targets if target.strategy in current)
+    if ensemble_active and ENSEMBLE in current:
+        subjects.add(ENSEMBLE)
+    deployed = [
+        item for item in registry.listed(connection) if item.deployment_stage == "production"
+    ]
+    lifecycle_detail = (
+        ", ".join(f"{row.name}: {row.stage}" for row in selected)
+        or "No configured lifecycle records"
+    )
+    if not rules:
+        lifecycle_detail += (
+            "; no configured rule is at canary/live. "
+            "Validation and shadow-fill gates must pass first."
+        )
+    checks = [
+        check(
+            "Trading node",
+            "blocked"
+            if not node.up or node.mode != "paper"
+            else "clear"
+            if scope_published
+            else "unknown",
+            f"{node.state}; environment: {node.mode or 'unknown'}"
+            + ("" if scope_published else "; current rule selection not yet published to the node"),
+        ),
+        check(
+            "Independent breakers",
+            "blocked" if stopped or halted else "degraded" if active or paused else "clear",
+            stopped
+            or (
+                "Trading state halted"
+                if halted
+                else ", ".join([*active, *paused]) or "No active breaker reported"
+            ),
+        ),
+        drift_check("Model drift", current, subjects, required=bool(subjects)),
+        check(
+            "Model registry",
+            "unknown" if not deployed else "clear",
+            f"{len(deployed)} registered production model(s); forward eligibility is separate",
+            required=ensemble_active,
+        ),
+        check(
+            "Strategy lifecycle",
+            "clear" if rules else "unknown",
+            lifecycle_detail,
+        ),
+    ]
+    other = set(current) - subjects
+    if other:
+        checks.append(drift_check("Research model drift", current, other, required=False))
+    if ensemble_check is not None:
+        detail = ensemble_check.detail
+        if not ensemble_active:
+            detail += "; ensemble is not an active execution source"
+        checks.append(
+            ensemble_check.model_copy(
+                update={"required_for_practice": ensemble_active, "detail": detail}
+            )
+        )
+    denied, unverified = [], []
+    for symbol in sorted(symbols):
         verdict = connection.execute(
             sa.select(compliance_verdicts)
             .where(
@@ -129,22 +262,16 @@ def database_checks(
             denied.append(symbol)
         elif verdict is None:
             unverified.append(symbol)
-    checks.append(
-        check(
-            "Market data",
-            "blocked" if flagged else "unknown" if missing or not symbols else "clear",
-            "; ".join(
-                filter(
-                    None,
-                    [
-                        "Missing/stale: " + ", ".join(missing) if missing else "",
-                        "Flagged: " + ", ".join(flagged) if flagged else "",
-                    ],
-                )
+    checks.append(market_data_check(connection, symbols, now, required=bool(symbols)))
+    research_symbols = {
+        symbol for spec in STRATEGIES.values() for symbol in spec.universe
+    } - symbols
+    if research_symbols:
+        checks.append(
+            market_data_check(
+                connection, research_symbols, now, required=False, name="Research market data"
             )
-            or ("Recent completed daily bars present" if symbols else "No configured symbols"),
         )
-    )
     checks.append(
         check(
             "Shariah evidence",
@@ -161,8 +288,9 @@ def database_checks(
             or (
                 "Recorded eligibility only; per-order screening remains mandatory"
                 if symbols
-                else "No configured symbols"
+                else "No execution or held symbols"
             ),
+            required=bool(symbols),
         )
     )
     return checks
@@ -212,9 +340,9 @@ def assess(
     ]
     state: Literal["blocked", "degraded", "unknown"] = (
         "blocked"
-        if any(item.state == "blocked" for item in checks)
+        if any(item.state == "blocked" and item.required_for_practice for item in checks)
         else "degraded"
-        if any(item.state == "degraded" for item in checks)
+        if any(item.state == "degraded" and item.required_for_practice for item in checks)
         else "unknown"
     )
     return Readiness(

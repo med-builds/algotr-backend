@@ -12,7 +12,7 @@ from sqlalchemy.engine import Connection, Engine
 from app.bridge import commands
 from app.core import breakers
 from app.core.agents import ENSEMBLE
-from app.core.tables import arbiter_runs, autopilot, strategy_targets
+from app.core.tables import arbiter_runs, autopilot, strategies, strategy_targets
 from app.features.models import health
 from trading_node import metrics
 from trading_node.actors.breaker_guard import NodeBreakerGuard
@@ -223,14 +223,29 @@ class PortfolioArbiter(DataActor):
             ).one_or_none()
             api = api_targets(connection)
             api_names = {target.strategy for target in api}
-            targets = [*self.targets.values(), *api]
+            allowed = set(settings.rule_names or []) if settings is not None else set()
+            stages = {
+                row.name: (row.stage, str(row.version_id))
+                for row in connection.execute(
+                    sa.select(strategies.c.name, strategies.c.stage, strategies.c.version_id)
+                )
+            }
+            targets = [
+                *[
+                    target
+                    for target in self.targets.values()
+                    if stages.get(target.strategy) == (target.stage, target.version_id)
+                    and (target.stage == "shadow" or target.strategy in allowed)
+                ],
+                *api,
+            ]
             stopped = breakers.stopped(connection)
             paused = breakers.paused(connection)
             now = datetime.now(UTC)
             found = health.read(connection, now)
             blocked, factors = health.blocked(found), health.factors(found)
             cut = BREAKER_CUT if breakers.portfolio_cut(connection) else 1.0
-        if settings is None or settings.mode == "off":
+        if settings is None or settings.rule_names is None or settings.mode == "off":
             return None
         everyone = targets
         managed = set(settings.managed or [])
@@ -271,9 +286,19 @@ class PortfolioArbiter(DataActor):
             if target.stage == "shadow" and self.shadow is not None:
                 self.shadow.submit(target, equity, prices)
         trades = settings.mode == TRADING_MODE and bool(result.orders)
-        metrics.ARBITER_RUNS.labels("yes" if trades else "no").inc()
         with self.engine.begin() as connection:
             command_id = None
+            current = connection.execute(sa.select(autopilot).with_for_update()).one_or_none()
+            if trades and (
+                current is None
+                or current.updated != settings.updated
+                or current.mode != settings.mode
+                or current.rule_names != settings.rule_names
+                or current.target_batch_id != settings.target_batch_id
+            ):
+                trades = False
+                result.notes.append("Autopilot settings changed during arbitration; no orders sent")
+            metrics.ARBITER_RUNS.labels("yes" if trades else "no").inc()
             if trades:
                 commands.lock_buy_checks(connection)
                 pending = commands.pending_buys(connection)

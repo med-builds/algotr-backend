@@ -13,6 +13,7 @@ from app.core.broker import get_trading_client
 from app.features.models import health
 from app.features.systematic import readiness
 from app.features.systematic.automation import Automation
+from app.features.systematic.catalog import TEMPLATES, configured_rules
 from app.features.systematic.nav import Book
 from app.features.systematic.router import get_automation
 from app.features.systematic.schemas import AutomationConfig, AutomationStatus
@@ -35,17 +36,26 @@ def seed_clear_db(database: Engine, symbols: set[str], now: datetime, tmp_path: 
         ):
             conn.execute(sa.insert(tables.node_status).values(name=name, value=value, updated=now))
         conn.execute(sa.insert(tables.trading_state).values(id=1, halted=False))
+        conn.execute(
+            sa.insert(tables.autopilot).values(
+                mode="dry-run",
+                allocation=0.1,
+                crypto=False,
+                rule_names=configured_rules(AutomationConfig()),
+            )
+        )
         health.write(
             conn,
             {
-                "ppo": health.StrategyHealth(
-                    subject="ppo",
+                name: health.StrategyHealth(
+                    subject=name,
                     failure_type="none",
                     factor=1.0,
                     reason="Every measure within its bounds",
                     since=now,
                     updated=now,
                 )
+                for name in ("ppo", "sac", "a2c", "halal-etf-trend")
             },
         )
         registry.register(
@@ -66,7 +76,7 @@ def seed_clear_db(database: Engine, symbols: set[str], now: datetime, tmp_path: 
                 id=ver_id,
                 strategy="halal-etf-trend",
                 code_hash="abc",
-                params={"name": "halal-etf-trend"},
+                params=TEMPLATES["halal-etf-trend"].model_dump(mode="json"),
                 engine="vector",
             )
         )
@@ -114,7 +124,9 @@ def test_database_checks_all_clear_with_valid_shariah_drift_lifecycle_and_bars(
     seed_clear_db(database, symbols, now, tmp_path)
 
     with database.connect() as conn:
-        checks = by_name(readiness.database_checks(conn, symbols, now))
+        checks = by_name(
+            readiness.database_checks(conn, symbols, now, AutomationConfig(), ensemble_active=True)
+        )
 
     assert checks["Trading node"].state == "clear"
     assert checks["Independent breakers"].state == "clear"
@@ -178,7 +190,9 @@ def test_database_checks_report_shariah_drift_lifecycle_and_node_blockers(
         )
 
     with database.connect() as conn:
-        checks = by_name(readiness.database_checks(conn, symbols, now))
+        checks = by_name(
+            readiness.database_checks(conn, symbols, now, AutomationConfig(), ensemble_active=True)
+        )
         assert checks["Shariah evidence"].state == "blocked"
         assert "Denied: AAPL" in checks["Shariah evidence"].detail
         assert "No current verdict: BTC/USD" in checks["Shariah evidence"].detail
@@ -210,7 +224,9 @@ def test_database_checks_report_shariah_drift_lifecycle_and_node_blockers(
         )
 
     with database.connect() as conn:
-        blocked = by_name(readiness.database_checks(conn, symbols, now))
+        blocked = by_name(
+            readiness.database_checks(conn, symbols, now, AutomationConfig(), ensemble_active=True)
+        )
         assert blocked["Model drift"].state == "blocked"
         assert blocked["Independent breakers"].state == "blocked"
         assert blocked["Trading node"].state == "blocked"
@@ -220,11 +236,13 @@ def test_assess_preserves_automation_and_order_authorization_gates(
     database: Engine, tmp_path: Path
 ) -> None:
     now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
-    symbols = {"AAPL", "SPUS"}
+    symbols = {"AAPL", "SPUS", "HLAL"}
     seed_clear_db(database, symbols, now, tmp_path)
 
     with database.connect() as conn:
-        db_checks = readiness.database_checks(conn, symbols, now)
+        db_checks = readiness.database_checks(
+            conn, symbols, now, AutomationConfig(), ensemble_active=True
+        )
 
     dry_status = AutomationStatus(
         config=AutomationConfig(mode="dry-run"),
@@ -259,7 +277,9 @@ def test_assess_preserves_automation_and_order_authorization_gates(
     )
     paper_map = by_name(paper_ready.checks)
     assert all(
-        check.state == "clear" for name, check in paper_map.items() if name != "Order authorization"
+        check.state == "clear"
+        for name, check in paper_map.items()
+        if name != "Order authorization" and check.required_for_practice
     )
     assert paper_map["Order authorization"].state == "unknown"
     assert paper_ready.authorization_verified is False
@@ -306,6 +326,7 @@ def test_readiness_endpoint_reports_ai_ensemble_gate_and_shariah_checks(
         degraded_checks = {c["name"]: c for c in degraded["checks"]}
         assert degraded_checks["Shariah evidence"]["state"] == "clear"
         assert degraded_checks["AI ensemble gate"]["state"] == "degraded"
+        assert degraded_checks["AI ensemble gate"]["required_for_practice"] is False
         assert degraded_checks["Automation mode"]["state"] == "blocked"
         assert degraded_checks["Order authorization"]["state"] == "unknown"
         assert degraded["authorization_verified"] is False
@@ -319,3 +340,110 @@ def test_readiness_endpoint_reports_ai_ensemble_gate_and_shariah_checks(
     finally:
         app.dependency_overrides.pop(get_automation, None)
         app.dependency_overrides.pop(get_trading_client, None)
+
+
+def test_readiness_scopes_research_failures_without_hiding_them(
+    database: Engine, tmp_path: Path
+) -> None:
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    seed_clear_db(database, {"SPUS", "HLAL", "BTC/USD"}, now, tmp_path)
+    with database.begin() as conn:
+        conn.execute(
+            sa.update(tables.daily_bars)
+            .where(tables.daily_bars.c.symbol == "BTC/USD")
+            .values(quality_flags=data_quality.CROSS_SOURCE)
+        )
+        health.write(
+            conn,
+            {
+                "ppo": health.StrategyHealth(
+                    subject="ppo",
+                    failure_type="technical",
+                    factor=0,
+                    reason="Divergence",
+                    since=now,
+                    updated=now,
+                )
+            },
+        )
+        btc_version = uuid4()
+        conn.execute(
+            sa.insert(tables.strategy_versions).values(
+                id=btc_version,
+                strategy="btc-trend-200",
+                code_hash="btc",
+                params=TEMPLATES["btc-trend-200"].model_dump(mode="json"),
+                engine="vector",
+            )
+        )
+        conn.execute(
+            sa.insert(tables.strategies).values(
+                name="btc-trend-200", stage="canary", version_id=btc_version, stage_since=now
+            )
+        )
+    config = AutomationConfig(
+        mode="dry-run", strategies=["halal-etf-trend", "btc-trend-200"], crypto=False
+    )
+    ai = readiness.check("AI ensemble gate", "degraded", "Forward evidence failed")
+    with database.connect() as conn:
+        checks = by_name(readiness.database_checks(conn, set(), now, config, ensemble_check=ai))
+        assert checks["Market data"].state == "clear"
+        assert checks["Model drift"].state == "clear"
+        assert checks["Strategy lifecycle"].state == "clear"
+        assert checks["AI ensemble gate"].state == "degraded"
+        assert not checks["AI ensemble gate"].required_for_practice
+        assert checks["Research market data"].state == "blocked"
+        assert "BTC/USD" in checks["Research market data"].detail
+        assert "cross_source" in checks["Research market data"].detail
+        assert not checks["Research market data"].required_for_practice
+        assert checks["Research model drift"].state == "blocked"
+        assert not checks["Research model drift"].required_for_practice
+        # A flagged asset already held is still mandatory, even if its strategy is disabled.
+        held = by_name(readiness.database_checks(conn, {"BTC/USD"}, now, config, ensemble_check=ai))
+        assert held["Market data"].state == "blocked" and held["Market data"].required_for_practice
+        enabled_crypto = by_name(
+            readiness.database_checks(
+                conn, set(), now, config.model_copy(update={"crypto": True}), ensemble_check=ai
+            )
+        )
+        assert enabled_crypto["Market data"].state == "blocked"
+        assert enabled_crypto["Market data"].required_for_practice
+        # An actually admitted ensemble must still satisfy its evidence and drift checks.
+        active = by_name(
+            readiness.database_checks(
+                conn, set(), now, config, ensemble_active=True, ensemble_check=ai
+            )
+        )
+        assert active["AI ensemble gate"].required_for_practice
+        assert (
+            active["Model drift"].state == "blocked" and active["Model drift"].required_for_practice
+        )
+        paused = by_name(
+            readiness.database_checks(
+                conn,
+                set(),
+                now,
+                config.model_copy(update={"paused": ["halal-etf-trend"]}),
+                ensemble_check=ai,
+            )
+        )
+        assert (
+            paused["Strategy lifecycle"].state == "unknown"
+            and paused["Strategy lifecycle"].required_for_practice
+        )
+
+
+def test_native_scope_is_published_from_actual_configuration(database: Engine) -> None:
+    from app.features.systematic.targets import PlatformLink
+
+    config = AutomationConfig(
+        mode="dry-run", strategies=["halal-etf-trend", "btc-trend-200"], crypto=False
+    )
+    PlatformLink().publish(config, [])
+    with database.connect() as conn:
+        assert conn.execute(sa.select(tables.autopilot.c.rule_names)).scalar_one() == [
+            "halal-etf-trend"
+        ]
+    PlatformLink().publish(config.model_copy(update={"paused": ["halal-etf-trend"]}), [])
+    with database.connect() as conn:
+        assert conn.execute(sa.select(tables.autopilot.c.rule_names)).scalar_one() == []

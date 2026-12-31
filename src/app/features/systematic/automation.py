@@ -24,7 +24,7 @@ from app.core.settings_revision import check_revision
 from app.core.sleeve import Sleeve, SleeveProvider
 from app.features.portfolio import service as portfolio
 from app.features.systematic import execution, lab, nav, rebalance, research, targets
-from app.features.systematic.catalog import STRATEGIES, is_crypto
+from app.features.systematic.catalog import STRATEGIES, configured_rules, is_crypto
 from app.features.systematic.nav import Book
 from app.features.systematic.schemas import (
     AutomationConfig,
@@ -316,21 +316,7 @@ class Automation:
             return []
         if self.lifecycle is not None:
             staged = set(self.lifecycle.trading())
-            if not config.automatic:
-                return [
-                    name
-                    for name in config.strategies
-                    if name in staged
-                    and name not in config.paused
-                    and (config.crypto or not is_crypto(STRATEGIES[name]))
-                ]
-            return [
-                name
-                for name, spec in STRATEGIES.items()
-                if name in staged
-                and name not in config.paused
-                and (config.crypto or not is_crypto(spec))
-            ]
+            return [name for name in configured_rules(config) if name in staged]
         if not config.automatic:
             return [name for name in config.strategies if name not in config.paused]
         admitted: list[str] = (
@@ -446,10 +432,12 @@ class Automation:
 
     def run(self) -> RunRecord:
         """Plan and, in paper mode, execute one rebalance; the outcome is always recorded."""
-        config = self.state.config
-        if config.mode == "off":
-            raise AutomationDisabledError("Automation is off")
         with self.lock:
+            config = self.state.config
+            if config.mode == "off":
+                raise AutomationDisabledError("Automation is off")
+            # Refresh the native scope when the automatic catalog changes, including preview runs.
+            self.publish()
             self._settle()
             record = self._attempt(config)
             self.state.runs = [*self.state.runs, record][-MAX_RUNS:]

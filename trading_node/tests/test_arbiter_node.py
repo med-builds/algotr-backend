@@ -63,7 +63,9 @@ def stage(database: sa.engine.Engine, name: str, where: str, allocation: float =
         )
         connection.execute(sa.delete(autopilot))
         connection.execute(
-            sa.insert(autopilot).values(id=1, mode="paper", allocation=allocation, crypto=False)
+            sa.insert(autopilot).values(
+                id=1, mode="paper", allocation=allocation, crypto=False, rule_names=list(TEMPLATES)
+            )
         )
     return str(version)
 
@@ -194,3 +196,20 @@ def test_a_global_kill_switch_leaves_the_arbiter_wanting_nothing_held(
     assert positions == []
     assert arbiter.last is not None and arbiter.last.weights == {}
     assert "Global kill switch: drill; nothing is held" in arbiter.last.notes
+
+
+def test_native_scope_respects_published_rule_selection_and_keeps_shadow_evidence(
+    database: sa.engine.Engine,
+) -> None:
+    stage(database, "halal-etf-trend", "live")
+    stage(database, "halal-etf-rotation", "canary")
+    stage(database, "halal-multi-trend", "shadow")
+    with database.begin() as connection:
+        connection.execute(sa.update(autopilot).values(rule_names=["halal-etf-trend"]))
+    assert {item.name for item in factory.deployed(database)} == {
+        "halal-etf-trend",
+        "halal-multi-trend",
+    }
+    with database.begin() as connection:
+        connection.execute(sa.update(autopilot).values(rule_names=None))
+    assert {item.name for item in factory.deployed(database)} == {"halal-multi-trend"}
