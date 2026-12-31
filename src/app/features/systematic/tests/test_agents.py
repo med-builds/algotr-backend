@@ -285,9 +285,11 @@ def test_a_retrain_request_trains_that_agent_at_the_next_run_and_is_then_cleared
     sidecar.calls.clear()
     assert desk.request_retrain("ai-sac").startswith("scheduled")
     assert desk.due("sac") and not desk.due("ppo")
+    assert {agent.algorithm for agent in desk.status().agents if agent.retrain_pending} == {"sac"}
     desk.run()
     assert [params["algorithm"] for task, params in sidecar.calls if task == "ai_train"] == ["sac"]
     assert desk.state.retrain == []
+    assert not any(agent.retrain_pending for agent in desk.status().agents)
 
 
 def test_the_ensemble_asks_for_every_agent_and_other_names_are_not_applicable(

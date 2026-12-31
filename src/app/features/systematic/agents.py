@@ -203,6 +203,7 @@ class AgentStatus(BaseModel):
     target: dict[str, float]
     unexplained: int = 0
     challenger: ChallengerStatus | None = None
+    retrain_pending: bool = False
 
 
 class AgentsStatus(BaseModel):
@@ -811,6 +812,7 @@ class AgentDesk:
                     else {},
                     unexplained=len(shadow.pending) if shadow else 0,
                     challenger=self.challenger_status(algorithm),
+                    retrain_pending=algorithm in self.state.retrain,
                 )
             )
         blend = self._blend()
