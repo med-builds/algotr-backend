@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -11,7 +12,12 @@ from app.main import app
 def test_stale_alert_settings_cannot_resurrect_deleted_or_fired_price_alerts(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    center = AlertCenter(Mail(), tmp_path / "alerts.json", tmp_path / "alerts.jsonl")
+    center = AlertCenter(
+        Mail(),
+        tmp_path / "alerts.json",
+        tmp_path / "alerts.jsonl",
+        client=httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200))),
+    )
     log = AuditLog(tmp_path / "audit.jsonl")
     monkeypatch.setattr(app.state, "alerts", center, raising=False)
     monkeypatch.setattr(app.state, "audit", log, raising=False)

@@ -639,16 +639,55 @@ def test_modifying_a_limit_order_replaces_it_at_alpaca(rig: Rig) -> None:
         request = submitted_request(rig)
         push_update(rig, request, "new")
         wait_until(lambda: rig.trading.replace_order_by_id.call_args is not None)
-        replaced = {"limit_price": "69000"}
-        push_update(rig, request, "replaced", order=replaced)
+        push_update(
+            rig,
+            request,
+            "replaced",
+            order={"status": "replaced", "replaced_by": support.OTHER_ORDER_ID},
+        )
+        push_update(
+            rig,
+            request,
+            "new",
+            order={
+                "id": support.OTHER_ORDER_ID,
+                "client_order_id": "alpaca-generated-id",
+                "replaces": support.ORDER_ID,
+                "limit_price": "69000",
+            },
+        )
+        wait_until(lambda: "OrderUpdated" in strategy.events)
+        # A late cancellation of the superseded Alpaca order is not a cancellation of
+        # its confirmed successor, whose fills now belong to the same Nautilus order.
+        push_update(rig, request, "canceled", order={"status": "canceled"})
+        push_update(
+            rig,
+            request,
+            "fill",
+            order={
+                "id": support.OTHER_ORDER_ID,
+                "client_order_id": "alpaca-generated-id",
+                "replaces": support.ORDER_ID,
+                "status": "filled",
+                "filled_qty": "0.001",
+                "limit_price": "69000",
+            },
+            qty=0.001,
+            price=69000.0,
+            execution_id=support.FILL_ID_ONE,
+        )
+        wait_until(lambda: "OrderFilled" in strategy.events)
 
     run_scripted(node, script)
 
     order_id, replace = rig.trading.replace_order_by_id.call_args.args
     assert order_id == str(support.ORDER_ID)
     assert replace.limit_price == 69000
-    assert strategy.events[-1] == "OrderUpdated"
+    assert "OrderUpdated" in strategy.events
+    assert "OrderCanceled" not in strategy.events
+    assert strategy.events[-1] == "OrderFilled"
     assert order_of(node, strategy).price == Price.from_str("69000")
+    assert str(order_of(node, strategy).venue_order_id) == str(support.OTHER_ORDER_ID)
 
 
 def test_updates_for_orders_nautilus_did_not_place_are_ignored(rig: Rig) -> None:

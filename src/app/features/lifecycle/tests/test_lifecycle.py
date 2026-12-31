@@ -225,13 +225,13 @@ def test_too_few_decisions_keep_it_validated(database: Engine) -> None:
 
 
 def shadow_fixture(database: Engine, days_ago: int) -> None:
-    day = (datetime.now(UTC) - timedelta(days=days_ago)).date()
+    stamp = datetime.now(UTC) - timedelta(days=days_ago)
     closes = prices_of(uptrend)(STRATEGIES[ETF]).closes
-    price = float(closes.loc[pd.Timestamp(day), "SPUS"])
+    price = float(closes.loc[pd.Timestamp(stamp.date()), "SPUS"])
     with database.begin() as connection:
         connection.execute(
             sa.insert(shadow_orders).values(
-                time=datetime(day.year, day.month, day.day, 15, tzinfo=UTC),
+                time=stamp,
                 strategy=ETF,
                 symbol="SPUS",
                 side="buy",
@@ -284,9 +284,10 @@ def test_a_canary_that_matches_its_shadow_for_sixty_days_waits_for_approval_to_g
             .values(time=datetime.now(UTC) - timedelta(days=90))
         )
     put_in(database, ETF, "canary", 90)
-    day = (datetime.now(UTC) - timedelta(days=90)).date()
-    price = float(prices_of(uptrend)(STRATEGIES[ETF]).closes.loc[pd.Timestamp(day), "SPUS"])
-    stamp = datetime(day.year, day.month, day.day, 15, tzinfo=UTC)
+    stamp = datetime.now(UTC) - timedelta(days=90)
+    price = float(
+        prices_of(uptrend)(STRATEGIES[ETF]).closes.loc[pd.Timestamp(stamp.date()), "SPUS"]
+    )
     with database.begin() as connection:
         connection.execute(
             sa.insert(node_orders).values(
