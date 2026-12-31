@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.core.database import transaction
 from app.core.tables import arbiter_runs, autopilot, order_commands, strategy_targets
+from app.features.systematic.catalog import configured_rules
 from app.features.systematic.schemas import AutomationConfig, ExecutedOrder, Plan
 
 SLEEVE = "scanner-sleeve"
@@ -59,6 +60,7 @@ class PlatformLink:
                 "mode": config.mode,
                 "allocation": config.allocation,
                 "crypto": config.crypto,
+                "rule_names": configured_rules(config),
                 "managed": sorted({*known, *managed}),
                 "updated": datetime.now(UTC),
             }

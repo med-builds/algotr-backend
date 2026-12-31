@@ -356,6 +356,7 @@ autopilot = sa.Table(
     sa.Column("mode", sa.String(16), nullable=False),
     sa.Column("allocation", sa.Float, nullable=False),
     sa.Column("crypto", sa.Boolean, nullable=False),
+    sa.Column("rule_names", JSONB),
     sa.Column("managed", JSONB, nullable=False, server_default="[]"),
     sa.Column("updated", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
     sa.Column("target_batch_id", UUID(as_uuid=True)),

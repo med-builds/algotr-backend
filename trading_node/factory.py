@@ -76,7 +76,12 @@ def deployed(engine: Engine) -> list[Deployed]:
     total = 0.0 if settings is None else settings.allocation
     crypto = settings is not None and settings.crypto
     specs = [(row, StrategySpec.model_validate(row.params)) for row in rows]
-    known = [(row, spec) for row, spec in specs if crypto or not is_crypto(spec)]
+    allowed = set(settings.rule_names or []) if settings is not None else set()
+    known = [
+        (row, spec)
+        for row, spec in specs
+        if (crypto or not is_crypto(spec)) and (row.stage == "shadow" or row.name in allowed)
+    ]
     share = total / len(known) if known else 0.0
     return [
         Deployed(row.name, row.stage, str(row.id), share * CAPITAL.get(row.stage, 1.0), spec)

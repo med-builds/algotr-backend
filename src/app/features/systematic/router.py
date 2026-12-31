@@ -138,12 +138,7 @@ def read_readiness(automation: Scheduler, request: Request) -> readiness.Readine
     now = datetime.now(UTC)
     status = automation.status()
     extra = []
-    symbols = {
-        symbol
-        for name in status.config.strategies
-        if name in STRATEGIES
-        for symbol in STRATEGIES[name].universe
-    }
+    symbols: set[str] = set()
     blocked = None
     try:
         account = get_account(automation.trading, automation.settings.alpaca_paper)
@@ -174,36 +169,46 @@ def read_readiness(automation: Scheduler, request: Request) -> readiness.Readine
                 "Cash and long-only account", "unknown", "Broker account or holdings unavailable"
             )
         )
-    try:
-        with transaction() as connection:
-            extra.extend(readiness.database_checks(connection, symbols, now))
-    except Exception:
-        extra.append(
-            readiness.check(
-                "Persistent operational evidence", "unknown", "Database checks unavailable"
-            )
-        )
     desk = getattr(request.app.state, "agents", None)
     if desk is None or not desk.enabled:
-        extra.append(
-            readiness.check("AI ensemble gate", "unknown", "AI desk not enabled or unavailable")
+        ai_check = readiness.check(
+            "AI ensemble gate", "unknown", "AI desk not enabled or unavailable"
         )
     else:
         try:
             admitted = desk.ensemble_eligible()
-            extra.append(
-                readiness.check(
-                    "AI ensemble gate",
-                    "clear" if admitted else "degraded",
-                    "Forward registry and ensemble lab gates passed"
-                    if admitted
-                    else "Forward registry or ensemble lab evidence missing or failed",
-                )
+            ai_check = readiness.check(
+                "AI ensemble gate",
+                "clear" if admitted else "degraded",
+                "Forward registry and ensemble lab gates passed"
+                if admitted
+                else "Forward registry or ensemble lab evidence missing or failed",
             )
         except Exception:
-            extra.append(
-                readiness.check("AI ensemble gate", "unknown", "Eligibility evidence unavailable")
+            ai_check = readiness.check(
+                "AI ensemble gate", "unknown", "Eligibility evidence unavailable"
             )
+    try:
+        with transaction() as connection:
+            extra.extend(
+                readiness.database_checks(
+                    connection,
+                    symbols,
+                    now,
+                    status.config,
+                    ensemble_active=automation.ensemble_admitted(status.config),
+                    ensemble_check=ai_check,
+                )
+            )
+    except Exception:
+        extra.extend(
+            [
+                readiness.check(
+                    "Persistent operational evidence", "unknown", "Database checks unavailable"
+                ),
+                ai_check,
+            ]
+        )
     ledger = getattr(request.app.state, "ledger", None)
     last = ledger.last if ledger is not None else None
     if (

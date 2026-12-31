@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 
 from app.core.database import transaction
 from app.core.tables import strategy_definition_versions, strategy_definitions, strategy_trials
-from app.features.systematic.schemas import StrategySpec
+from app.features.systematic.schemas import AutomationConfig, StrategySpec
 
 logger = logging.getLogger(__name__)
 
@@ -344,3 +344,15 @@ def open_registry() -> bool:
     if added:
         logger.info("Added the built-in strategies %s", ", ".join(added))
     return STRATEGIES.refresh()
+
+
+def configured_rules(config: AutomationConfig) -> list[str]:
+    """Rule names eligible for selection, before lifecycle and capital gates."""
+    names = STRATEGIES if config.automatic else config.strategies
+    return [
+        name
+        for name in names
+        if name in STRATEGIES
+        and name not in config.paused
+        and (config.crypto or not is_crypto(STRATEGIES[name]))
+    ]
